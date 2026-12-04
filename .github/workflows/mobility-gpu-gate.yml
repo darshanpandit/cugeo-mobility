@@ -1,0 +1,80 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Executes cugeo-mobility Rust, NVRTC CUDA binary64 oracle parity, compute-sanitizer, and Python
+# differential oracle checks on self-hosted NVIDIA GPU runners (ai-beast, erebus).
+
+name: Mobility GPU Gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_sanitizer:
+        description: "Run compute-sanitizer memcheck on gpu_oracle_gate"
+        required: false
+        default: "true"
+        type: string
+  push:
+    branches:
+      - "main"
+      - "feat/**"
+      - "agent/**"
+  pull_request:
+    branches:
+      - "main"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobility-gpu-gate-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  gpu-oracle-gate:
+    runs-on: [self-hosted, linux, gpu]
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Probe GPU hardware and CUDA toolchain
+        run: |
+          nvidia-smi --query-gpu=index,name,compute_cap,driver_version,memory.total,memory.free --format=csv
+          rustc --version
+          cargo --version
+
+      - name: Run Rust host unit tests and clippy
+        run: |
+          RUSTFLAGS="-D warnings" cargo test
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run live CUDA binary64 oracle parity gate
+        run: |
+          flock --timeout 600 /tmp/cugeo-gpu0.lock \
+            cargo run --release -p cugeo-mobility-cuda --bin gpu_oracle_gate
+
+      - name: Run CUDA Compute Sanitizer memcheck
+        if: ${{ inputs.run_sanitizer != 'false' }}
+        run: |
+          CS_BIN="$(command -v compute-sanitizer || true)"
+          if [ -z "$CS_BIN" ] && [ -x /usr/local/cuda/bin/compute-sanitizer ]; then
+            CS_BIN="/usr/local/cuda/bin/compute-sanitizer"
+          fi
+          if [ -z "$CS_BIN" ] || [ ! -x "$CS_BIN" ]; then
+            echo "ERROR: compute-sanitizer required by gate but not found on PATH or /usr/local/cuda/bin" >&2
+            exit 1
+          fi
+          flock --timeout 600 /tmp/cugeo-gpu0.lock \
+            "$CS_BIN" --tool memcheck --error-exitcode=1 \
+            target/release/gpu_oracle_gate
+
+      - name: Build PyO3 wheel and run Python differential oracle suite
+        run: |
+          uv venv .venv --clear --python 3.12
+          uv pip install --python .venv/bin/python maturin pytest numpy pandas geopandas shapely pyarrow pyproj movingpandas trackintel
+          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release --manifest-path crates/python/Cargo.toml
+          flock --timeout 600 /tmp/cugeo-gpu0.lock \
+            .venv/bin/pytest -v -p no:cacheprovider tests/test_differential_oracle.py

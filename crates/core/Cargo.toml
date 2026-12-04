@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "cugeo-mobility-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Segmented CSR trajectory containers, contracts, and parallel host mobility algorithms"
+
+[dependencies]
+rayon.workspace = true
+serde.workspace = true

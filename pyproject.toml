@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "cugeo-mobility"
+version = "0.1.0"
+description = "CUDA and Rust accelerated MovingPandas, scikit-mobility, and Trackintel primitives"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+dependencies = ["numpy>=1.26"]
+
+[project.optional-dependencies]
+oracle = ["movingpandas>=0.19", "scikit-mobility>=1.3", "trackintel>=1.3", "geopandas>=1.0"]
+
+[tool.maturin]
+manifest-path = "crates/python/Cargo.toml"
+python-source = "python"
+module-name = "cugeo.mobility._rust"

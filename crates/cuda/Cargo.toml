@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "cugeo-mobility-cuda"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Runtime-loaded CUDA Driver + NVRTC binary64 kernels for cugeo-mobility"
+
+[lib]
+name = "cugeo_mobility_cuda"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gpu_oracle_gate"
+path = "src/bin/gpu_oracle_gate.rs"
+
+[dependencies]
+cugeo-mobility-core = { path = "../core" }
+libloading.workspace = true
+serde.workspace = true

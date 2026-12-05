@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "cugeo-mobility-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Standalone Rust + CUDA CLI for Parquet trajectory pipelines, staypoints, flows, and map-matching"
+
+[[bin]]
+name = "cugeo-mobility"
+path = "src/main.rs"
+
+[dependencies]
+arrow-array.workspace = true
+arrow-schema.workspace = true
+clap.workspace = true
+cugeo-mobility-core = { path = "../core" }
+cugeo-mobility-cuda = { path = "../cuda" }
+serde_json.workspace = true

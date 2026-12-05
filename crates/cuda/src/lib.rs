@@ -9,6 +9,7 @@
 
 pub mod kalman_ptrail_gpu;
 pub mod mapmatch_gpu;
+pub mod pipeline;
 pub mod skmob_ext_gpu;
 pub mod skmob_gpu;
 pub mod spatial_grid_gpu;
@@ -26,6 +27,10 @@ use kalman_ptrail_gpu::{
 use libloading::Library;
 use mapmatch_gpu::{CandidatesKernelArgs, ViterbiKernelArgs};
 pub use mapmatch_gpu::MAPMATCH_KERNEL_SRC;
+pub use pipeline::{
+    DevicePipelineOutput, DevicePtrailResult, GpuExecutionPlan, PipelineBackend, PipelineOutput,
+    PipelineStage, PipelineStageConfig, StaypointStageConfig, TrajectoryPipeline,
+};
 use serde::{Deserialize, Serialize};
 use skmob_ext_gpu::{
     HomeAndMaxDistKernelArgs, KGyrationKernelArgs, SinkhornColStepKernelArgs,
@@ -91,7 +96,7 @@ pub(crate) fn check_cu(status: CuResult, op: &str) -> Result<()> {
     }
 }
 
-fn check_i32_len(len: usize, label: &str) -> Result<c_int> {
+pub(crate) fn check_i32_len(len: usize, label: &str) -> Result<c_int> {
     c_int::try_from(len).map_err(|_| {
         MobilityError::new(
             ErrorCode::DeviceMemoryExhausted,
@@ -387,9 +392,27 @@ impl<T: Copy> Drop for DeviceBuffer<T> {
 }
 
 #[derive(Debug)]
-enum DevicePointCount {
+pub(crate) enum DevicePointCount {
     Known(usize),
     DeferredOffsetSlot(DeviceBuffer<i64>),
+}
+
+impl DevicePointCount {
+    pub(crate) fn resolve(&self, ctx: &CudaMobilityContext) -> Result<usize> {
+        match self {
+            Self::Known(n) => Ok(*n),
+            Self::DeferredOffsetSlot(slot) => {
+                let mut raw = [0_i64; 1];
+                slot.download_into(ctx, &mut raw)?;
+                usize::try_from(raw[0]).map_err(|_| {
+                    MobilityError::new(
+                        ErrorCode::NonMonotonicOffsets,
+                        "negative compacted point count on device",
+                    )
+                })
+            }
+        }
+    }
 }
 
 /// Device-resident kinematic columns produced by `compute_kinematics_device` without host roundtrips.
@@ -409,19 +432,7 @@ pub struct DeviceKinematicsResult {
 impl DeviceKinematicsResult {
     /// Materialize device kinematic columns onto host memory.
     pub fn download(&self, ctx: &CudaMobilityContext) -> Result<KinematicsResult> {
-        let n = match &self.point_count {
-            DevicePointCount::Known(n) => *n,
-            DevicePointCount::DeferredOffsetSlot(slot) => {
-                let mut raw = [0_i64; 1];
-                slot.download_into(ctx, &mut raw)?;
-                usize::try_from(raw[0]).map_err(|_| {
-                    MobilityError::new(
-                        ErrorCode::NonMonotonicOffsets,
-                        "negative compacted point count on device",
-                    )
-                })?
-            }
-        };
+        let n = self.point_count.resolve(ctx)?;
         if self.num_trajectories == 0 {
             return Ok(KinematicsResult {
                 step_dist_m: vec![],
@@ -446,19 +457,23 @@ impl DeviceKinematicsResult {
 }
 
 /// GPU-resident segmented CSR trajectory columns supporting zero-DtoH stage chaining and Arrow C Device exchange.
-#[derive(Debug)]
+///
+/// Column buffers are reference-counted (`Arc<DeviceBuffer<_>>`) so cloning or coordinate-only
+/// transforms such as `smooth_kalman_rts_device` share immutable metadata (`traj_offsets`, `t_ns`,
+/// `traj_ids`) in `O(1)` with zero host copies and zero `cuMemcpyDtoD` transfers.
+#[derive(Debug, Clone)]
 pub struct DeviceTrajectoryBuffer {
-    device_id: i64,
-    num_trajectories: usize,
-    point_capacity: usize,
-    exact_num_points: OnceLock<usize>,
-    sync_event_addr: usize,
-    coord_mode: CoordMode,
-    traj_offsets: DeviceBuffer<i64>,
-    x: DeviceBuffer<f64>,
-    y: DeviceBuffer<f64>,
-    t_ns: DeviceBuffer<i64>,
-    traj_ids: Option<DeviceBuffer<i64>>,
+    pub(crate) device_id: i64,
+    pub(crate) num_trajectories: usize,
+    pub(crate) point_capacity: usize,
+    pub(crate) exact_num_points: Arc<OnceLock<usize>>,
+    pub(crate) sync_event_addr: usize,
+    pub(crate) coord_mode: CoordMode,
+    pub(crate) traj_offsets: Arc<DeviceBuffer<i64>>,
+    pub(crate) x: Arc<DeviceBuffer<f64>>,
+    pub(crate) y: Arc<DeviceBuffer<f64>>,
+    pub(crate) t_ns: Arc<DeviceBuffer<i64>>,
+    pub(crate) traj_ids: Option<Arc<DeviceBuffer<i64>>>,
 }
 
 impl DeviceTrajectoryBuffer {
@@ -468,13 +483,13 @@ impl DeviceTrajectoryBuffer {
         let _ = check_i32_len(m, "num_trajectories")?;
         let n = buf.num_points();
 
-        let traj_offsets = DeviceBuffer::upload(ctx, buf.traj_offsets())?;
-        let x = DeviceBuffer::upload(ctx, buf.x())?;
-        let y = DeviceBuffer::upload(ctx, buf.y())?;
-        let t_ns = DeviceBuffer::upload(ctx, buf.t_ns())?;
-        let traj_ids = Some(DeviceBuffer::upload(ctx, buf.traj_ids())?);
+        let traj_offsets = Arc::new(DeviceBuffer::upload(ctx, buf.traj_offsets())?);
+        let x = Arc::new(DeviceBuffer::upload(ctx, buf.x())?);
+        let y = Arc::new(DeviceBuffer::upload(ctx, buf.y())?);
+        let t_ns = Arc::new(DeviceBuffer::upload(ctx, buf.t_ns())?);
+        let traj_ids = Some(Arc::new(DeviceBuffer::upload(ctx, buf.traj_ids())?));
 
-        let exact_num_points = OnceLock::new();
+        let exact_num_points = Arc::new(OnceLock::new());
         let _ = exact_num_points.set(n);
 
         Ok(Self {
@@ -508,7 +523,7 @@ impl DeviceTrajectoryBuffer {
         )?;
         let _ = check_i32_len(validated.num_trajectories, "num_trajectories")?;
 
-        let exact_num_points = OnceLock::new();
+        let exact_num_points = Arc::new(OnceLock::new());
         let _ = exact_num_points.set(validated.num_points);
 
         Ok(Self {
@@ -518,20 +533,29 @@ impl DeviceTrajectoryBuffer {
             exact_num_points,
             sync_event_addr: validated.sync_event_addr,
             coord_mode: validated.coord_mode,
-            traj_offsets: DeviceBuffer::borrow_raw(
+            traj_offsets: Arc::new(DeviceBuffer::borrow_raw(
                 validated.traj_offsets_dptr,
                 validated.num_trajectories + 1,
-            ),
-            x: DeviceBuffer::borrow_raw(validated.x_dptr, validated.num_points),
-            y: DeviceBuffer::borrow_raw(validated.y_dptr, validated.num_points),
-            t_ns: DeviceBuffer::borrow_raw(validated.t_ns_dptr, validated.num_points),
+            )),
+            x: Arc::new(DeviceBuffer::borrow_raw(
+                validated.x_dptr,
+                validated.num_points,
+            )),
+            y: Arc::new(DeviceBuffer::borrow_raw(
+                validated.y_dptr,
+                validated.num_points,
+            )),
+            t_ns: Arc::new(DeviceBuffer::borrow_raw(
+                validated.t_ns_dptr,
+                validated.num_points,
+            )),
             traj_ids: validated
                 .traj_ids_dptr
-                .map(|p| DeviceBuffer::borrow_raw(p, validated.num_trajectories)),
+                .map(|p| Arc::new(DeviceBuffer::borrow_raw(p, validated.num_trajectories))),
         })
     }
 
-    fn check_device(&self, ctx: &CudaMobilityContext) -> Result<()> {
+    pub(crate) fn check_device(&self, ctx: &CudaMobilityContext) -> Result<()> {
         if self.device_id != ctx.props.device_ordinal as i64 {
             return Err(MobilityError::new(
                 ErrorCode::InvalidParameter,
@@ -542,6 +566,63 @@ impl DeviceTrajectoryBuffer {
             ));
         }
         Ok(())
+    }
+
+    pub(crate) fn capture_point_count(&self, ctx: &CudaMobilityContext) -> Result<DevicePointCount> {
+        if let Some(&n) = self.exact_num_points.get() {
+            return Ok(DevicePointCount::Known(n));
+        }
+        let slot = DeviceBuffer::<i64>::alloc_uninit(ctx, 1)?;
+        let src_last = self
+            .traj_offsets
+            .as_device_ptr()
+            .checked_add((self.num_trajectories as u64) * 8)
+            .ok_or_else(|| {
+                MobilityError::new(
+                    ErrorCode::InvalidParameter,
+                    "traj_offsets device pointer overflow",
+                )
+            })?;
+        unsafe {
+            check_cu(
+                (ctx.inner.cu_memcpy_dtod)(
+                    slot.as_device_ptr(),
+                    src_last,
+                    std::mem::size_of::<i64>(),
+                ),
+                "cuMemcpyDtoD(deferred_point_count)",
+            )?;
+        }
+        Ok(DevicePointCount::DeferredOffsetSlot(slot))
+    }
+
+    pub(crate) fn clone_or_copy_traj_ids(
+        &self,
+        ctx: &CudaMobilityContext,
+    ) -> Result<Option<Arc<DeviceBuffer<i64>>>> {
+        match &self.traj_ids {
+            Some(src_ids) => match &src_ids.backing {
+                DeviceBacking::Context(_) => Ok(Some(Arc::clone(src_ids))),
+                DeviceBacking::Driver(_) | DeviceBacking::Borrowed => {
+                    let dst_ids = DeviceBuffer::<i64>::alloc_uninit(ctx, self.num_trajectories)?;
+                    let bytes = self.num_trajectories * std::mem::size_of::<i64>();
+                    if bytes > 0 {
+                        unsafe {
+                            check_cu(
+                                (ctx.inner.cu_memcpy_dtod)(
+                                    dst_ids.as_device_ptr(),
+                                    src_ids.as_device_ptr(),
+                                    bytes,
+                                ),
+                                "cuMemcpyDtoD(traj_ids)",
+                            )?;
+                        }
+                    }
+                    Ok(Some(Arc::new(dst_ids)))
+                }
+            },
+            None => Ok(None),
+        }
     }
 
     fn resolve_num_points(&self) -> Result<usize> {
@@ -623,7 +704,7 @@ impl DeviceTrajectoryBuffer {
 
     #[inline]
     pub fn traj_ids_dptr(&self) -> Option<CuDevicePtr> {
-        self.traj_ids.as_ref().map(DeviceBuffer::as_device_ptr)
+        self.traj_ids.as_deref().map(DeviceBuffer::as_device_ptr)
     }
 
     /// Export a `DeviceTrajectoryDescriptor` suitable for `ARROW_DEVICE_CUDA` zero-copy exchange.
@@ -795,23 +876,7 @@ impl DeviceTrajectoryBuffer {
             }
         }
 
-        let point_count = if let Some(&n) = self.exact_num_points.get() {
-            DevicePointCount::Known(n)
-        } else {
-            let slot = DeviceBuffer::<i64>::alloc_uninit(ctx, 1)?;
-            let src_last = self.traj_offsets.as_device_ptr() + (m as u64) * 8;
-            unsafe {
-                check_cu(
-                    (ctx.inner.cu_memcpy_dtod)(
-                        slot.as_device_ptr(),
-                        src_last,
-                        std::mem::size_of::<i64>(),
-                    ),
-                    "cuMemcpyDtoD(kinematics_point_count)",
-                )?;
-            }
-            DevicePointCount::DeferredOffsetSlot(slot)
-        };
+        let point_count = self.capture_point_count(ctx)?;
 
         Ok(DeviceKinematicsResult {
             num_trajectories: m,
@@ -841,37 +906,14 @@ impl DeviceTrajectoryBuffer {
         let cap = self.point_capacity;
         let m_i32 = check_i32_len(m, "num_trajectories")?;
 
-        let copy_ids_on_device = || -> Result<Option<DeviceBuffer<i64>>> {
-            match &self.traj_ids {
-                Some(src_ids) => {
-                    let dst_ids = DeviceBuffer::<i64>::alloc_uninit(ctx, m)?;
-                    let bytes = m * std::mem::size_of::<i64>();
-                    if bytes > 0 {
-                        unsafe {
-                            check_cu(
-                                (ctx.inner.cu_memcpy_dtod)(
-                                    dst_ids.as_device_ptr(),
-                                    src_ids.as_device_ptr(),
-                                    bytes,
-                                ),
-                                "cuMemcpyDtoD(traj_ids)",
-                            )?;
-                        }
-                    }
-                    Ok(Some(dst_ids))
-                }
-                None => Ok(None),
-            }
-        };
-
         if m == 0 || cap == 0 {
             let d_mask = DeviceBuffer::<u8>::alloc_uninit(ctx, 0)?;
             let d_offsets = DeviceBuffer::<i64>::alloc_zeroed(ctx, m + 1)?;
             let d_x = DeviceBuffer::<f64>::alloc_uninit(ctx, 0)?;
             let d_y = DeviceBuffer::<f64>::alloc_uninit(ctx, 0)?;
             let d_t = DeviceBuffer::<i64>::alloc_uninit(ctx, 0)?;
-            let d_ids = copy_ids_on_device()?;
-            let exact_num_points = OnceLock::new();
+            let d_ids = self.clone_or_copy_traj_ids(ctx)?;
+            let exact_num_points = Arc::new(OnceLock::new());
             let _ = exact_num_points.set(0);
             return Ok((
                 DeviceTrajectoryBuffer {
@@ -881,10 +923,10 @@ impl DeviceTrajectoryBuffer {
                     exact_num_points,
                     sync_event_addr: 0,
                     coord_mode: self.coord_mode,
-                    traj_offsets: d_offsets,
-                    x: d_x,
-                    y: d_y,
-                    t_ns: d_t,
+                    traj_offsets: Arc::new(d_offsets),
+                    x: Arc::new(d_x),
+                    y: Arc::new(d_y),
+                    t_ns: Arc::new(d_t),
                     traj_ids: d_ids,
                 },
                 d_mask,
@@ -903,7 +945,7 @@ impl DeviceTrajectoryBuffer {
         let d_new_x = DeviceBuffer::<f64>::alloc_uninit(ctx, cap)?;
         let d_new_y = DeviceBuffer::<f64>::alloc_uninit(ctx, cap)?;
         let d_new_t = DeviceBuffer::<i64>::alloc_uninit(ctx, cap)?;
-        let d_new_ids = copy_ids_on_device()?;
+        let d_new_ids = self.clone_or_copy_traj_ids(ctx)?;
 
         let block = ctx.props.block_threads(m);
         let grid = (m as u32).div_ceil(block).max(1);
@@ -1034,13 +1076,13 @@ impl DeviceTrajectoryBuffer {
             device_id: self.device_id,
             num_trajectories: m,
             point_capacity: cap,
-            exact_num_points: OnceLock::new(),
+            exact_num_points: Arc::new(OnceLock::new()),
             sync_event_addr: 0,
             coord_mode: self.coord_mode,
-            traj_offsets: d_new_offsets,
-            x: d_new_x,
-            y: d_new_y,
-            t_ns: d_new_t,
+            traj_offsets: Arc::new(d_new_offsets),
+            x: Arc::new(d_new_x),
+            y: Arc::new(d_new_y),
+            t_ns: Arc::new(d_new_t),
             traj_ids: d_new_ids,
         };
         Ok((compacted, d_mask))
@@ -1122,10 +1164,10 @@ pub struct CudaMobilityContext {
     pub(crate) inner: Arc<CudaContextInner>,
     fn_kinematics: CuFunction,
     fn_gyration: CuFunction,
-    fn_simplify: CuFunction,
-    fn_count_kept: CuFunction,
-    fn_exclusive_scan: CuFunction,
-    fn_scatter_kept: CuFunction,
+    pub(crate) fn_simplify: CuFunction,
+    pub(crate) fn_count_kept: CuFunction,
+    pub(crate) fn_exclusive_scan: CuFunction,
+    pub(crate) fn_scatter_kept: CuFunction,
     fn_entropy: CuFunction,
     fn_radiation: CuFunction,
     fn_gravity: CuFunction,
@@ -1138,9 +1180,9 @@ pub struct CudaMobilityContext {
     fn_sinkhorn_row: CuFunction,
     fn_sinkhorn_col: CuFunction,
     fn_sinkhorn_emit: CuFunction,
-    fn_clean_speed_outliers: CuFunction,
-    fn_kalman_rts: CuFunction,
-    fn_ptrail_features: CuFunction,
+    pub(crate) fn_clean_speed_outliers: CuFunction,
+    pub(crate) fn_kalman_rts: CuFunction,
+    pub(crate) fn_ptrail_features: CuFunction,
     staypoints_launcher: StaypointsKernelLauncher,
     trackintel_launcher: TrackintelKernelLauncher,
     pub props: HardwareProperties,
@@ -1420,12 +1462,70 @@ impl CudaMobilityContext {
         self.inner.dtoh_count.load(Ordering::Relaxed)
     }
 
+    /// Alias for [`Self::dtoh_transfer_count`]: total `cuMemcpyDtoH_v2` transfers on this context.
+    #[inline]
+    pub fn dtoh_count(&self) -> u64 {
+        self.dtoh_transfer_count()
+    }
+
+    /// Reset this context's `cuMemcpyDtoH_v2` transfer counter to zero.
+    #[inline]
+    pub fn reset_dtoh_count(&self) {
+        self.inner.dtoh_count.store(0, Ordering::Relaxed);
+    }
+
     /// Execute `gyration_csr_f64` on a device-resident buffer without host roundtrips.
     pub fn radius_of_gyration_device(
         &self,
         buf: &DeviceTrajectoryBuffer,
     ) -> Result<DeviceBuffer<f64>> {
         buf.radius_of_gyration_device(self)
+    }
+
+    /// Execute `kalman_rts_cv_csr_f64` on a device-resident buffer with zero `cuMemcpyDtoH`.
+    pub fn smooth_kalman_rts_device(
+        &self,
+        buf: &DeviceTrajectoryBuffer,
+        measurement_sigma_m: f64,
+        process_accel_sigma_mps2: f64,
+    ) -> Result<DeviceTrajectoryBuffer> {
+        buf.smooth_kalman_rts_device(self, measurement_sigma_m, process_accel_sigma_mps2)
+    }
+
+    /// Execute `ptrail_features_csr_f64` on a device-resident buffer with zero `cuMemcpyDtoH`.
+    pub fn ptrail_features_device(
+        &self,
+        buf: &DeviceTrajectoryBuffer,
+    ) -> Result<DevicePtrailResult> {
+        buf.ptrail_features_device(self)
+    }
+
+    /// Execute `clean_speed_outliers_csr_f64` keep-mask kernel on a device-resident buffer with zero `cuMemcpyDtoH`.
+    pub fn clean_speed_outliers_mask_device(
+        &self,
+        buf: &DeviceTrajectoryBuffer,
+        max_speed_mps: f64,
+    ) -> Result<DeviceBuffer<u8>> {
+        buf.clean_speed_outliers_mask_device(self, max_speed_mps)
+    }
+
+    /// Execute `clean_speed_outliers_csr_f64` and compact kept vertices in VRAM with zero `cuMemcpyDtoH`.
+    pub fn clean_speed_outliers_device(
+        &self,
+        buf: &DeviceTrajectoryBuffer,
+        max_speed_mps: f64,
+    ) -> Result<DeviceTrajectoryBuffer> {
+        buf.clean_speed_outliers_device(self, max_speed_mps)
+    }
+
+    /// Execute `simplify_csr_f64` keep-mask kernel on a device-resident buffer with zero `cuMemcpyDtoH`.
+    pub fn simplify_mask_device(
+        &self,
+        buf: &DeviceTrajectoryBuffer,
+        tolerance_m: f64,
+        method: SimplifyMethod,
+    ) -> Result<DeviceBuffer<u8>> {
+        buf.simplify_mask_device(self, tolerance_m, method)
     }
 
     /// Execute `gyration_csr_f64` on the GPU.

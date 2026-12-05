@@ -17,7 +17,9 @@ use cugeo_mobility_core::{
     EprParams, ErrorCode, MapMatchConfig, MapMatchResult, RefusalClass, RoadEdge, RoadNetworkCsr,
     RoadSpatialGridCsr, SimplifyMethod, StayPoint, TrajectoryBuffer, UNMATCHED_EDGE_ID,
 };
-use cugeo_mobility_cuda::{CudaMobilityContext, DeviceTrajectoryBuffer};
+use cugeo_mobility_cuda::{
+    CudaMobilityContext, DeviceTrajectoryBuffer, PipelineBackend, TrajectoryPipeline,
+};
 use std::collections::HashSet;
 use std::time::Instant;
 
@@ -1327,6 +1329,290 @@ fn verify_kalman_rts_outliers_and_ptrail_parity(ctx: &CudaMobilityContext) {
     }
 }
 
+fn verify_vram_chained_pipeline(ctx: &CudaMobilityContext) {
+    let sec = 1_000_000_000_i64;
+
+    for mode in [
+        CoordMode::PlanarMetres,
+        CoordMode::Wgs84Sphere,
+        CoordMode::Wgs84Ellipsoid,
+    ] {
+        let (x, y) = match mode {
+            CoordMode::PlanarMetres => (
+                vec![
+                    12.0, // traj 1: singleton
+                    // traj 2: 9-point curving path (~45-65 m per 5 s step)
+                    0.0, 48.0, 102.0, 155.0, 210.0, 255.0, 290.0, 305.0, 310.0,
+                ],
+                vec![
+                    -5.0, // traj 1
+                    0.0, 4.0, 2.0, 14.0, 35.0, 72.0, 125.0, 185.0, 250.0,
+                ],
+            ),
+            CoordMode::Wgs84Sphere | CoordMode::Wgs84Ellipsoid => (
+                vec![
+                    -73.990,
+                    -73.9900, -73.9894, -73.9887, -73.9881, -73.9874, -73.9869, -73.9865, -73.9863,
+                    -73.9862,
+                ],
+                vec![
+                    40.740,
+                    40.7400, 40.74005, 40.74002, 40.74015, 40.74035, 40.74070, 40.74120, 40.74175,
+                    40.74235,
+                ],
+            ),
+        };
+        let t = vec![
+            sec,
+            0,
+            5 * sec,
+            10 * sec,
+            15 * sec,
+            20 * sec,
+            25 * sec,
+            30 * sec,
+            35 * sec,
+            40 * sec,
+        ];
+        // Traj 0 is empty `[0..0]`, Traj 1 is singleton `[0..1]`, Traj 2 has 9 points `[1..10]`.
+        let buf =
+            TrajectoryBuffer::new(vec![0, 0, 1, 10], x, y, t, Some(vec![7, 8, 9]), mode).unwrap();
+
+        // 1. Chained 4-stage VRAM pipeline: upload -> smooth_kalman_rts -> kinematics + ptrail + gyration.
+        ctx.reset_dtoh_count();
+        let d_raw = DeviceTrajectoryBuffer::upload(ctx, &buf).unwrap();
+        let raw_offsets_dptr = d_raw.traj_offsets_dptr();
+        let raw_t_ns_dptr = d_raw.t_ns_dptr();
+        let raw_ids_dptr = d_raw.traj_ids_dptr();
+        let raw_x_dptr = d_raw.x_dptr();
+        let raw_y_dptr = d_raw.y_dptr();
+        let d_smooth = d_raw.smooth_kalman_rts_device(ctx, 6.0, 1.2).unwrap();
+
+        // Immutable CSR metadata must be shared in O(1) via Arc with zero DtoD copies.
+        assert_eq!(d_smooth.traj_offsets_dptr(), raw_offsets_dptr);
+        assert_eq!(d_smooth.t_ns_dptr(), raw_t_ns_dptr);
+        assert_eq!(d_smooth.traj_ids_dptr(), raw_ids_dptr);
+        assert_ne!(d_smooth.x_dptr(), raw_x_dptr);
+        assert_ne!(d_smooth.y_dptr(), raw_y_dptr);
+
+        // Dropping `d_raw` frees raw `x`/`y` while `Arc` keeps shared metadata alive for downstream kernels.
+        drop(d_raw);
+        let d_kin = d_smooth.compute_kinematics_device(ctx).unwrap();
+        let d_ptrail = d_smooth.ptrail_features_device(ctx).unwrap();
+        let d_rg = d_smooth.radius_of_gyration_device(ctx).unwrap();
+        assert_eq!(
+            ctx.dtoh_count(),
+            0,
+            "chained 4-stage VRAM pipeline must perform zero DtoH copies"
+        );
+
+        // Download once after the chained pipeline and verify parity against CPU references.
+        let gpu_smooth = d_smooth.download(ctx).unwrap();
+        let gpu_kin = d_kin.download(ctx).unwrap();
+        let gpu_ptrail = d_ptrail.download(ctx).unwrap();
+        let gpu_rg = d_rg.download(ctx).unwrap();
+
+        let cpu_smooth = smooth_kalman_rts(&buf, 6.0, 1.2).unwrap();
+        let cpu_kin = compute_kinematics(&cpu_smooth);
+        let cpu_ptrail = compute_ptrail_features(&cpu_smooth);
+        let cpu_rg = radius_of_gyration_m(&cpu_smooth);
+
+        assert_eq!(gpu_smooth.traj_offsets(), cpu_smooth.traj_offsets());
+        assert_eq!(gpu_smooth.traj_ids(), cpu_smooth.traj_ids());
+        assert_eq!(gpu_smooth.t_ns(), cpu_smooth.t_ns());
+        for i in 0..cpu_smooth.num_points() {
+            assert_f64_close(gpu_smooth.x()[i], cpu_smooth.x()[i], 1e-10, "vram_chain.smooth.x");
+            assert_f64_close(gpu_smooth.y()[i], cpu_smooth.y()[i], 1e-10, "vram_chain.smooth.y");
+            assert_f64_close(
+                gpu_kin.step_dist_m[i],
+                cpu_kin.step_dist_m[i],
+                1e-7,
+                "vram_chain.kin.step_dist_m",
+            );
+            assert_f64_close(gpu_kin.dt_s[i], cpu_kin.dt_s[i], 1e-12, "vram_chain.kin.dt_s");
+            assert_f64_close(
+                gpu_kin.speed_mps[i],
+                cpu_kin.speed_mps[i],
+                1e-7,
+                "vram_chain.kin.speed_mps",
+            );
+            assert_f64_close(
+                gpu_kin.accel_mps2[i],
+                cpu_kin.accel_mps2[i],
+                1e-7,
+                "vram_chain.kin.accel_mps2",
+            );
+            assert_f64_close(
+                gpu_kin.bearing_deg[i],
+                cpu_kin.bearing_deg[i],
+                1e-7,
+                "vram_chain.kin.bearing_deg",
+            );
+            assert_f64_close(
+                gpu_ptrail.jerk_mps3[i],
+                cpu_ptrail.jerk_mps3[i],
+                1e-7,
+                "vram_chain.ptrail.jerk_mps3",
+            );
+            assert_f64_close(
+                gpu_ptrail.turn_angle_deg[i],
+                cpu_ptrail.turn_angle_deg[i],
+                1e-7,
+                "vram_chain.ptrail.turn_angle_deg",
+            );
+            assert_f64_close(
+                gpu_ptrail.bearing_rate_dps[i],
+                cpu_ptrail.bearing_rate_dps[i],
+                1e-7,
+                "vram_chain.ptrail.bearing_rate_dps",
+            );
+        }
+        for ti in 0..cpu_smooth.num_trajectories() {
+            assert_f64_close(
+                gpu_kin.total_length_m[ti],
+                cpu_kin.total_length_m[ti],
+                1e-7,
+                "vram_chain.kin.total_length_m",
+            );
+            assert_f64_close(
+                gpu_kin.duration_s[ti],
+                cpu_kin.duration_s[ti],
+                1e-12,
+                "vram_chain.kin.duration_s",
+            );
+            assert_f64_close(
+                gpu_ptrail.straightness_index[ti],
+                cpu_ptrail.straightness_index[ti],
+                1e-8,
+                "vram_chain.ptrail.straightness_index",
+            );
+            assert_f64_close(gpu_rg[ti], cpu_rg[ti], 1e-7, "vram_chain.rg");
+        }
+
+        // 2. Verify zero-DtoH device mask kernels (`clean_speed_outliers_mask_device`, `simplify_mask_device`).
+        let d_raw_mask = DeviceTrajectoryBuffer::upload(ctx, &buf).unwrap();
+        ctx.reset_dtoh_count();
+        let d_clean_mask = d_raw_mask.clean_speed_outliers_mask_device(ctx, 45.0).unwrap();
+        let d_simp_mask = d_smooth
+            .simplify_mask_device(ctx, 22.0, SimplifyMethod::DouglasPeucker)
+            .unwrap();
+        assert_eq!(
+            ctx.dtoh_count(),
+            0,
+            "device mask kernels must perform zero DtoH copies"
+        );
+        let gpu_clean_mask: Vec<bool> = d_clean_mask
+            .download(ctx)
+            .unwrap()
+            .into_iter()
+            .map(|b| b != 0)
+            .collect();
+        let gpu_simp_mask: Vec<bool> = d_simp_mask
+            .download(ctx)
+            .unwrap()
+            .into_iter()
+            .map(|b| b != 0)
+            .collect();
+        let (_, cpu_clean_mask) = clean_speed_outliers(&buf, 45.0).unwrap();
+        let (_, cpu_simp_mask) =
+            simplify_trajectories(&cpu_smooth, 22.0, SimplifyMethod::DouglasPeucker).unwrap();
+        assert_eq!(gpu_clean_mask, cpu_clean_mask);
+        assert_eq!(gpu_simp_mask, cpu_simp_mask);
+    }
+
+    // 3. Full `TrajectoryPipeline` (clean -> smooth -> simplify -> kinematics + ptrail + gyration)
+    //    with a speed-teleport spike and a sharp L-turn so keep-masks are strictly well-conditioned.
+    let noisy = TrajectoryBuffer::new(
+        vec![0, 0, 1, 10],
+        vec![
+            5.0, // singleton
+            // East along y = 0 with a 5000 m spike at index 3, then sharp North turn at x = 200 m
+            0.0, 50.0, 5000.0, 100.0, 150.0, 200.0, 200.0, 200.0, 200.0,
+        ],
+        vec![
+            5.0,
+            0.0, 0.2, 5000.0, -0.2, 0.1, 0.0, 80.0, 160.0, 240.0,
+        ],
+        vec![
+            sec,
+            0,
+            5 * sec,
+            6 * sec,
+            10 * sec,
+            15 * sec,
+            20 * sec,
+            25 * sec,
+            30 * sec,
+            35 * sec,
+        ],
+        Some(vec![100, 200, 300]),
+        CoordMode::PlanarMetres,
+    )
+    .unwrap();
+
+    let pipeline = TrajectoryPipeline::new()
+        .clean_speed_outliers(45.0)
+        .smooth_kalman_rts(4.0, 1.5)
+        .simplify(25.0, SimplifyMethod::TopDownTimeRatio)
+        .with_kinematics()
+        .with_ptrail()
+        .with_gyration();
+
+    let cpu_out = pipeline.run(&noisy, None).unwrap();
+    let gpu_out = pipeline.run(&noisy, Some(ctx)).unwrap();
+    assert_eq!(cpu_out.backend, PipelineBackend::CpuRayon);
+    assert_eq!(gpu_out.backend, PipelineBackend::CudaVram);
+    assert_eq!(
+        gpu_out.intermediate_dtoh_count, 0,
+        "full clean -> smooth -> simplify -> analytics GPU pipeline must execute zero intermediate DtoH"
+    );
+    assert_eq!(
+        gpu_out.trajectories.traj_offsets(),
+        cpu_out.trajectories.traj_offsets()
+    );
+    assert_eq!(gpu_out.trajectories.t_ns(), cpu_out.trajectories.t_ns());
+    for i in 0..cpu_out.trajectories.num_points() {
+        assert_f64_close(
+            gpu_out.trajectories.x()[i],
+            cpu_out.trajectories.x()[i],
+            1e-9,
+            "pipeline.traj.x",
+        );
+        assert_f64_close(
+            gpu_out.trajectories.y()[i],
+            cpu_out.trajectories.y()[i],
+            1e-9,
+            "pipeline.traj.y",
+        );
+    }
+    let gk = gpu_out.kinematics.as_ref().unwrap();
+    let ck = cpu_out.kinematics.as_ref().unwrap();
+    let gp = gpu_out.ptrail.as_ref().unwrap();
+    let cp = cpu_out.ptrail.as_ref().unwrap();
+    let grg = gpu_out.radius_of_gyration_m.as_ref().unwrap();
+    let crg = cpu_out.radius_of_gyration_m.as_ref().unwrap();
+    for i in 0..ck.speed_mps.len() {
+        assert_f64_close(gk.speed_mps[i], ck.speed_mps[i], 1e-7, "pipeline.speed");
+        assert_f64_close(gk.accel_mps2[i], ck.accel_mps2[i], 1e-7, "pipeline.accel");
+        assert_f64_close(gp.jerk_mps3[i], cp.jerk_mps3[i], 1e-7, "pipeline.jerk");
+        assert_f64_close(
+            gp.turn_angle_deg[i],
+            cp.turn_angle_deg[i],
+            1e-7,
+            "pipeline.turn_angle",
+        );
+    }
+    for ti in 0..crg.len() {
+        assert_f64_close(grg[ti], crg[ti], 1e-7, "pipeline.rg");
+        assert_f64_close(
+            gp.straightness_index[ti],
+            cp.straightness_index[ti],
+            1e-8,
+            "pipeline.straightness",
+        );
+    }
+}
+
 fn main() {
     let ctx = match CudaMobilityContext::open(0) {
         Ok(ctx) => ctx,
@@ -1341,6 +1627,7 @@ fn main() {
     };
 
     verify_zero_dtoh_device_pipeline(&ctx);
+    verify_vram_chained_pipeline(&ctx);
     verify_kinematics_and_gyration_all_modes(&ctx);
     verify_simplify_and_spiral_71(&ctx);
     verify_staypoints_short_and_warp_buckets(&ctx);

@@ -15,8 +15,11 @@
 use crate::buffer::{TrajectoryBuffer, TrajectorySlice};
 use crate::error::{ErrorCode, MobilityError, Result};
 use crate::geodesy::{distance_m, to_local_enu_m, CoordMode, WGS84_MEAN_RADIUS_M};
+use petgraph::graph::{DiGraph, NodeIndex};
+use petgraph::visit::EdgeRef;
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
+use rstar::{RTree, RTreeObject, AABB};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
@@ -70,8 +73,27 @@ pub struct CandidateMatch {
     pub log_emission: f64,
 }
 
-/// Directed weighted road network in CSR adjacency layout preserving caller edge IDs `0..num_edges()`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy)]
+struct EdgeBox {
+    edge_id: u32,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+}
+
+impl RTreeObject for EdgeBox {
+    type Envelope = AABB<[f64; 2]>;
+
+    #[inline]
+    fn envelope(&self) -> Self::Envelope {
+        AABB::from_corners([self.min_x, self.min_y], [self.max_x, self.max_y])
+    }
+}
+
+/// Directed weighted road network in CSR adjacency layout preserving caller edge IDs `0..num_edges()`,
+/// backed by a `petgraph::DiGraph` for CPU routing and an `rstar::RTree` for spatial candidate lookup.
+#[derive(Debug, Clone)]
 pub struct RoadNetworkCsr {
     num_nodes: usize,
     coord_mode: CoordMode,
@@ -86,10 +108,103 @@ pub struct RoadNetworkCsr {
     x2: Vec<f64>,
     y2: Vec<f64>,
     edge_length_m: Vec<f64>,
-    bbox_min_x: Vec<f64>,
-    bbox_max_x: Vec<f64>,
-    bbox_min_y: Vec<f64>,
-    bbox_max_y: Vec<f64>,
+    net_min_x: f64,
+    net_max_x: f64,
+    net_min_y: f64,
+    net_max_y: f64,
+    graph: DiGraph<(), f64, u32>,
+    edge_rtree: RTree<EdgeBox>,
+}
+
+impl PartialEq for RoadNetworkCsr {
+    fn eq(&self, other: &Self) -> bool {
+        self.num_nodes == other.num_nodes
+            && self.coord_mode == other.coord_mode
+            && self.node_offsets == other.node_offsets
+            && self.csr_edge_ids == other.csr_edge_ids
+            && self.csr_targets == other.csr_targets
+            && self.csr_weights_m == other.csr_weights_m
+            && self.edge_source == other.edge_source
+            && self.edge_target == other.edge_target
+            && self.x1 == other.x1
+            && self.y1 == other.y1
+            && self.x2 == other.x2
+            && self.y2 == other.y2
+            && self.edge_length_m == other.edge_length_m
+    }
+}
+
+#[derive(Serialize)]
+struct RoadNetworkCsrRef<'a> {
+    num_nodes: usize,
+    coord_mode: CoordMode,
+    edge_source: &'a [u32],
+    edge_target: &'a [u32],
+    x1: &'a [f64],
+    y1: &'a [f64],
+    x2: &'a [f64],
+    y2: &'a [f64],
+    edge_length_m: &'a [f64],
+}
+
+#[derive(Deserialize)]
+struct RoadNetworkCsrOwned {
+    num_nodes: usize,
+    coord_mode: CoordMode,
+    edge_source: Vec<u32>,
+    edge_target: Vec<u32>,
+    x1: Vec<f64>,
+    y1: Vec<f64>,
+    x2: Vec<f64>,
+    y2: Vec<f64>,
+    edge_length_m: Vec<f64>,
+}
+
+impl Serialize for RoadNetworkCsr {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        RoadNetworkCsrRef {
+            num_nodes: self.num_nodes,
+            coord_mode: self.coord_mode,
+            edge_source: &self.edge_source,
+            edge_target: &self.edge_target,
+            x1: &self.x1,
+            y1: &self.y1,
+            x2: &self.x2,
+            y2: &self.y2,
+            edge_length_m: &self.edge_length_m,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RoadNetworkCsr {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = RoadNetworkCsrOwned::deserialize(deserializer)?;
+        let e_count = raw.edge_source.len();
+        if raw.edge_target.len() != e_count
+            || raw.x1.len() != e_count
+            || raw.y1.len() != e_count
+            || raw.x2.len() != e_count
+            || raw.y2.len() != e_count
+            || raw.edge_length_m.len() != e_count
+        {
+            return Err(serde::de::Error::custom(
+                "inconsistent edge column lengths in RoadNetworkCsr",
+            ));
+        }
+        let edges: Vec<RoadEdge> = (0..e_count)
+            .map(|i| RoadEdge {
+                source: raw.edge_source[i],
+                target: raw.edge_target[i],
+                x1: raw.x1[i],
+                y1: raw.y1[i],
+                x2: raw.x2[i],
+                y2: raw.y2[i],
+                length_m: raw.edge_length_m[i],
+            })
+            .collect();
+        RoadNetworkCsr::new(raw.num_nodes, edges, raw.coord_mode).map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -173,9 +288,16 @@ impl DijkstraScratch {
 }
 
 impl RoadNetworkCsr {
-    /// Validate endpoints, node bounds, and non-negative weights, and assemble outgoing CSR tables.
+    /// Validate endpoints, node bounds, and non-negative weights, and assemble outgoing CSR tables,
+    /// a `petgraph::DiGraph` for CPU routing, and an `rstar::RTree` for spatial candidate lookup.
     pub fn new(num_nodes: usize, edges: Vec<RoadEdge>, coord_mode: CoordMode) -> Result<Self> {
         let e_count = edges.len();
+        if num_nodes >= u32::MAX as usize || e_count >= u32::MAX as usize {
+            return Err(MobilityError::new(
+                ErrorCode::InvalidParameter,
+                "road network node or edge count exceeds u32 graph index capacity",
+            ));
+        }
         let check_lat = matches!(coord_mode, CoordMode::Wgs84Sphere | CoordMode::Wgs84Ellipsoid);
 
         let mut edge_source = Vec::with_capacity(e_count);
@@ -185,11 +307,18 @@ impl RoadNetworkCsr {
         let mut x2 = Vec::with_capacity(e_count);
         let mut y2 = Vec::with_capacity(e_count);
         let mut edge_length_m = Vec::with_capacity(e_count);
-        let mut bbox_min_x = Vec::with_capacity(e_count);
-        let mut bbox_max_x = Vec::with_capacity(e_count);
-        let mut bbox_min_y = Vec::with_capacity(e_count);
-        let mut bbox_max_y = Vec::with_capacity(e_count);
+        let mut edge_boxes = Vec::with_capacity(e_count);
         let mut out_degree = vec![0_usize; num_nodes];
+
+        let mut net_min_x = f64::INFINITY;
+        let mut net_max_x = f64::NEG_INFINITY;
+        let mut net_min_y = f64::INFINITY;
+        let mut net_max_y = f64::NEG_INFINITY;
+
+        let mut graph = DiGraph::<(), f64, u32>::with_capacity(num_nodes, e_count);
+        for _ in 0..num_nodes {
+            graph.add_node(());
+        }
 
         for (eid, edge) in edges.iter().enumerate() {
             if (edge.source as usize) >= num_nodes || (edge.target as usize) >= num_nodes {
@@ -224,6 +353,15 @@ impl RoadNetworkCsr {
                 ));
             }
 
+            let min_x = edge.x1.min(edge.x2);
+            let max_x = edge.x1.max(edge.x2);
+            let min_y = edge.y1.min(edge.y2);
+            let max_y = edge.y1.max(edge.y2);
+            net_min_x = net_min_x.min(min_x);
+            net_max_x = net_max_x.max(max_x);
+            net_min_y = net_min_y.min(min_y);
+            net_max_y = net_max_y.max(max_y);
+
             out_degree[edge.source as usize] += 1;
             edge_source.push(edge.source);
             edge_target.push(edge.target);
@@ -232,10 +370,18 @@ impl RoadNetworkCsr {
             x2.push(edge.x2);
             y2.push(edge.y2);
             edge_length_m.push(edge.length_m);
-            bbox_min_x.push(edge.x1.min(edge.x2));
-            bbox_max_x.push(edge.x1.max(edge.x2));
-            bbox_min_y.push(edge.y1.min(edge.y2));
-            bbox_max_y.push(edge.y1.max(edge.y2));
+            edge_boxes.push(EdgeBox {
+                edge_id: eid as u32,
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+            });
+            graph.add_edge(
+                NodeIndex::new(edge.source as usize),
+                NodeIndex::new(edge.target as usize),
+                edge.length_m,
+            );
         }
 
         let mut node_offsets = Vec::with_capacity(num_nodes + 1);
@@ -262,6 +408,8 @@ impl RoadNetworkCsr {
             csr_weights_m[slot] = edge.length_m;
         }
 
+        let edge_rtree = RTree::bulk_load(edge_boxes);
+
         Ok(Self {
             num_nodes,
             coord_mode,
@@ -276,10 +424,12 @@ impl RoadNetworkCsr {
             x2,
             y2,
             edge_length_m,
-            bbox_min_x,
-            bbox_max_x,
-            bbox_min_y,
-            bbox_max_y,
+            net_min_x,
+            net_max_x,
+            net_min_y,
+            net_max_y,
+            graph,
+            edge_rtree,
         })
     }
 
@@ -411,11 +561,9 @@ impl RoadNetworkCsr {
             if settled >= max_settled_nodes {
                 break;
             }
-            let row_start = self.node_offsets[node as usize] as usize;
-            let row_end = self.node_offsets[node as usize + 1] as usize;
-            for idx in row_start..row_end {
-                let next = self.csr_targets[idx];
-                let nd = d + self.csr_weights_m[idx];
+            for edge in self.graph.edges(NodeIndex::new(node as usize)) {
+                let next = edge.target().index() as u32;
+                let nd = d + *edge.weight();
                 if nd <= max_dist_m && nd < scratch.get_dist(next as usize) {
                     scratch.set_dist(next as usize, nd);
                     scratch.heap.push(Reverse((OrderedF64(nd), next)));
@@ -470,11 +618,9 @@ impl RoadNetworkCsr {
             if settled >= max_settled_nodes {
                 break;
             }
-            let row_start = self.node_offsets[node as usize] as usize;
-            let row_end = self.node_offsets[node as usize + 1] as usize;
-            for idx in row_start..row_end {
-                let next = self.csr_targets[idx];
-                let nd = d + self.csr_weights_m[idx];
+            for edge in self.graph.edges(NodeIndex::new(node as usize)) {
+                let next = edge.target().index() as u32;
+                let nd = d + *edge.weight();
                 if nd <= max_dist_m && nd < scratch.get_dist(next as usize) {
                     scratch.set_dist(next as usize, nd);
                     scratch.heap.push(Reverse((OrderedF64(nd), next)));
@@ -536,16 +682,24 @@ impl RoadNetworkCsr {
         search_radius_m: f64,
         sigma_z_m: f64,
     ) -> Vec<CandidateMatch> {
-        if k == 0 || self.num_edges() == 0 || search_radius_m < 0.0 {
+        if k == 0
+            || self.num_edges() == 0
+            || !px.is_finite()
+            || !py.is_finite()
+            || search_radius_m.is_nan()
+            || search_radius_m < 0.0
+        {
             return Vec::new();
         }
+        let Some(query_env) = self.candidate_query_envelope(px, py, search_radius_m) else {
+            return Vec::new();
+        };
+
         let mut best: Vec<CandidateMatch> = Vec::with_capacity(k.min(32));
         let mut radius_bound = search_radius_m;
 
-        for eid in 0..self.num_edges() {
-            if !self.bbox_may_intersect(eid, px, py, radius_bound) {
-                continue;
-            }
+        for edge_box in self.edge_rtree.locate_in_envelope_intersecting(query_env) {
+            let eid = edge_box.edge_id as usize;
             let cand = self.project_point_to_edge(eid, px, py, sigma_z_m);
             if cand.dist_perp_m > radius_bound {
                 continue;
@@ -569,27 +723,52 @@ impl RoadNetworkCsr {
     }
 
     #[inline]
-    fn bbox_may_intersect(&self, eid: usize, px: f64, py: f64, radius_m: f64) -> bool {
+    fn candidate_query_envelope(
+        &self,
+        px: f64,
+        py: f64,
+        search_radius_m: f64,
+    ) -> Option<AABB<[f64; 2]>> {
+        if search_radius_m.is_infinite() {
+            return Some(AABB::from_corners(
+                [self.net_min_x, self.net_min_y],
+                [self.net_max_x, self.net_max_y],
+            ));
+        }
         match self.coord_mode {
             CoordMode::PlanarMetres => {
-                px >= self.bbox_min_x[eid] - radius_m
-                    && px <= self.bbox_max_x[eid] + radius_m
-                    && py >= self.bbox_min_y[eid] - radius_m
-                    && py <= self.bbox_max_y[eid] + radius_m
+                let pad = search_radius_m * (1.0 + 1.0e-12) + 1.0e-12;
+                Some(AABB::from_corners(
+                    [
+                        (px - pad).clamp(f64::MIN, f64::MAX),
+                        (py - pad).clamp(f64::MIN, f64::MAX),
+                    ],
+                    [
+                        (px + pad).clamp(f64::MIN, f64::MAX),
+                        (py + pad).clamp(f64::MIN, f64::MAX),
+                    ],
+                ))
             }
             CoordMode::Wgs84Sphere | CoordMode::Wgs84Ellipsoid => {
-                let dlat_deg = (radius_m / WGS84_MEAN_RADIUS_M).to_degrees() * 1.02;
-                if py < self.bbox_min_y[eid] - dlat_deg || py > self.bbox_max_y[eid] + dlat_deg {
-                    return false;
+                let dlat_deg = (search_radius_m / WGS84_MEAN_RADIUS_M).to_degrees() * 1.02 + 1.0e-12;
+                if py + dlat_deg < -90.0 || py - dlat_deg > 90.0 {
+                    return None;
                 }
-                if py.abs() < 85.0 {
-                    let cos_lat = py.to_radians().cos().max(0.05);
-                    let dlon_deg = dlat_deg / cos_lat;
-                    if px < self.bbox_min_x[eid] - dlon_deg || px > self.bbox_max_x[eid] + dlon_deg {
-                        return false;
+                let lat_lo = (py - dlat_deg).max(-90.0);
+                let lat_hi = (py + dlat_deg).min(90.0);
+                let max_abs_lat = py.abs() + dlat_deg;
+                let (lon_lo, lon_hi) = if max_abs_lat >= 85.0 {
+                    (self.net_min_x, self.net_max_x)
+                } else {
+                    let cos_lat = max_abs_lat.to_radians().cos().max(0.05);
+                    let dlon_deg = dlat_deg / cos_lat + 1.0e-12;
+                    if dlon_deg >= 120.0 || (px - dlon_deg) < -180.0 || (px + dlon_deg) > 180.0 {
+                        (self.net_min_x, self.net_max_x)
+                    } else {
+                        (px - dlon_deg, px + dlon_deg)
                     }
-                }
-                true
+                };
+                Some(AABB::from_corners([lon_lo, lat_lo], [lon_hi, lat_hi]))
             }
         }
     }
@@ -1345,5 +1524,62 @@ mod tests {
         };
         let res = map_match_trajectories(&buf, &net, &cfg_trunc).unwrap();
         assert_eq!(res.broken_transitions, vec![1]);
+    }
+
+    #[test]
+    fn rtree_candidates_match_brute_force_and_parallel_edges_route_optimally() {
+        let brute_force_candidates =
+            |net: &RoadNetworkCsr, px: f64, py: f64, k: usize, radius: f64, sigma: f64| {
+                let mut all: Vec<CandidateMatch> = (0..net.num_edges())
+                    .map(|eid| net.project_point_to_edge(eid, px, py, sigma))
+                    .filter(|c| c.dist_perp_m <= radius)
+                    .collect();
+                all.sort_by(|a, b| {
+                    a.dist_perp_m
+                        .total_cmp(&b.dist_perp_m)
+                        .then_with(|| a.edge_id.cmp(&b.edge_id))
+                });
+                all.truncate(k);
+                all
+            };
+
+        let planar = build_manhattan_grid(6, 6, 50.0);
+        for &(px, py, r, k) in &[
+            (100.0, 100.0, 60.0, 4),
+            (125.0, 75.0, 30.0, 8),
+            (-20.0, 20.0, 40.0, 2),
+            (100.0, 100.0, f64::INFINITY, 6),
+        ] {
+            let got = planar.find_candidates(px, py, k, r, 4.0);
+            let exp = brute_force_candidates(&planar, px, py, k, r, 4.0);
+            assert_eq!(got, exp);
+        }
+
+        // Polar and antimeridian geodetic edges.
+        let geo_edges = vec![
+            RoadEdge::from_coords(CoordMode::Wgs84Ellipsoid, 0, 1, 179.998, 86.0, 179.999, 86.001),
+            RoadEdge::from_coords(CoordMode::Wgs84Ellipsoid, 1, 2, -179.999, 86.0, -179.998, 86.001),
+            RoadEdge::from_coords(CoordMode::Wgs84Ellipsoid, 0, 2, 179.998, -16.8, 179.999, -16.801),
+        ];
+        let geo_net = RoadNetworkCsr::new(3, geo_edges, CoordMode::Wgs84Ellipsoid).unwrap();
+        for &(px, py, r) in &[
+            (179.9985, 86.0005, 250.0),
+            (-179.9985, 86.0005, 250.0),
+            (179.9985, -16.8005, 250.0),
+            (179.9985, 89.5, 250.0),
+        ] {
+            let got = geo_net.find_candidates(px, py, 4, r, 5.0);
+            let exp = brute_force_candidates(&geo_net, px, py, 4, r, 5.0);
+            assert_eq!(got, exp);
+        }
+
+        // Parallel directed edges between the same endpoints must route along the shorter edge.
+        let par_edges = vec![
+            RoadEdge { source: 0, target: 1, x1: 0.0, y1: 0.0, x2: 100.0, y2: 0.0, length_m: 120.0 },
+            RoadEdge { source: 0, target: 1, x1: 0.0, y1: 0.0, x2: 100.0, y2: 0.0, length_m: 85.0 },
+        ];
+        let par_net = RoadNetworkCsr::new(2, par_edges, CoordMode::PlanarMetres).unwrap();
+        assert_eq!(par_net.route_distance_m(0, 1, 200.0), Some(85.0));
+        assert_eq!(par_net, par_net.clone());
     }
 }

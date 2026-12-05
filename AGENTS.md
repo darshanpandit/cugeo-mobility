@@ -1,43 +1,36 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # cugeo-mobility contributor guide
 
-Read the root [`AGENTS.md`](../AGENTS.md) first. All repository rules on simplicity,
-meaning-based dispatch, hardware-property dispatch, refusal codes, comments, and
-independent oracles apply here.
+`cugeo-mobility` is a standalone Rust + CUDA (`f64` NVRTC) mobility analytics engine built natively on Apache Arrow 60, Zstd Parquet, and zero-copy Arrow PyCapsule / `ARROW_DEVICE_CUDA` interchange.
 
-## Reference engines
+## Crate Architecture
 
-| Domain | Reference authority | Semantics |
-| --- | --- | --- |
-| Trajectory splitting, kinematics, generalization (Douglas-Peucker, TDTR) | `movingpandas` (`>=0.19`) | Planar metric or WGS 84 geodetic coordinates; synchronous Euclidean/geodesic TDTR residuals |
-| Individual & collective mobility metrics, Gravity & Radiation flows, EPR | `scikit-mobility` (`>=1.3`) | WGS 84 mean-sphere (`6371008.8 m`) or ellipsoid distances; Lempel-Ziv 76 real entropy |
-| Transport hierarchy (`Positionfixes` -> `Staypoints` -> `Triplegs` -> `Locations`) | `trackintel` (`>=1.3`) | Sliding-window spatial diameter and minimum duration thresholds |
+- **`crates/core`**: Segmented CSR `TrajectoryBuffer`, Arrow 60 C Data / `ARROW_DEVICE_CUDA` FFI, Zstd Parquet I/O (`parquet 60`), and parallel Rayon host algorithms built on standard Rust crates (`geo 0.34`, `rstar 0.14`, `petgraph 0.8`, `nalgebra 0.35`).
+- **`crates/cuda`**: Runtime-loaded CUDA Driver + NVRTC `binary64` (`f64`) kernels (`21` kernels across `8` `.cu` modules), `DeviceTrajectoryBuffer`, zero-`DtoH` chained VRAM `TrajectoryPipeline`, and the `gpu_oracle_gate` parity binary.
+- **`crates/cli`**: Standalone `cugeo-mobility` Parquet CLI (`clap`) for GPU/CPU trajectory pipelines, stay-points, OD flows, and Density-EPR synthesis.
+- **`crates/python` + `python/cugeo/mobility/`**: PyO3 (`abi3-py312`) zero-copy Arrow PyCapsule (`__arrow_c_stream__` / `__arrow_c_array__`) Python frontend for PyArrow, Polars, and DuckDB with zero Pandas/GeoPandas/Shapely runtime dependencies.
 
-Coordinate transformations belong to `cugeo-proj`. Polygon predicates, spatial
-joins, road-network nearest-segment queries, and GeoParquet/OSM PBF I/O belong
-to `cugeo-geometry`.
+## Memory and Numerical Contracts
 
-## Memory and numerical contracts
+- **Segmented CSR layout.** `TrajectoryBuffer` stores `M` trajectories across `N` points using `traj_offsets` of length `M + 1` (`0 == traj_offsets[0] <= ... <= traj_offsets[M] == N`), `x` (`f64`), `y` (`f64`), and `t_ns` (`i64` epoch nanoseconds, non-decreasing within each trajectory).
+- **`float64` coordinates.** Raw geographic and projected coordinates stay `f64` on host and device to prevent catastrophic cancellation on 1 Hz GPS deltas.
+- **Zero-`DtoH` VRAM chaining.** `DeviceTrajectoryBuffer` shares immutable CSR metadata via `Arc<DeviceBuffer<i64>>` so chained transforms (`clean -> smooth_kalman_rts -> simplify -> kinematics / ptrail / gyration`) run without intermediate host round-trips.
+- **Hardware-property dispatch.** `crates/cuda` queries runtime device attributes (compute capability, SM count, max shared memory per block) via `libcuda.so.1`. Never branch on GPU marketing names or PCI IDs.
+- **Dynamic CUDA loading.** `crates/cuda` loads `libcuda.so.1` and `libnvrtc.so` at run time so host builds and unit tests compile without a local CUDA toolkit. Missing drivers return `ErrorCode::CudaDriverUnavailable` (`RefusalClass::MissingCapability`), and `gpu_oracle_gate` exits `77` (`SKIP`), never a silent pass.
 
-- **Segmented CSR layout.** `TrajectoryBuffer` stores `M` trajectories across `N`
-  points using `traj_offsets` of length `M + 1` (`0 == traj_offsets[0] <= ... <= traj_offsets[M] == N`),
-  `x` (`f64`), `y` (`f64`), and `t_ns` (`i64` epoch nanoseconds, non-decreasing
-  within each trajectory).
-- **`float64` coordinates.** Raw geographic and projected coordinates stay `f64`
-  on host and device to prevent catastrophic cancellation on 1 Hz GPS deltas.
-- **Hardware-property dispatch.** `crates/cuda` queries runtime device attributes
-  (compute capability, SM count, max shared memory per block) via `libcuda.so.1`.
-  Never branch on GPU marketing names or PCI IDs.
-- **Dynamic CUDA loading.** `crates/cuda` loads `libcuda.so.1` and `libnvrtc.so`
-  at run time so host builds and unit tests compile without a local CUDA toolkit.
-  Missing drivers return `ErrorCode::CudaDriverUnavailable` (`RefusalClass::MissingCapability`),
-  and GPU-only tests report `SKIP` (exit 77 on CLI runners), never a silent pass.
-
-## Remote GPU verification (`ai-beast` and `erebus`)
-
-Run GPU parity and `compute-sanitizer` checks through `tools/gpu_fleet.py`:
+## Verification & Remote GPU Qualification (`ai-beast` and `erebus`)
 
 ```bash
-python3 tools/gpu_fleet.py probe
-python3 tools/gpu_fleet.py exec --host auto --subdir cugeo-mobility -- \
-  cargo test --release -p cugeo-mobility-cuda
+# Local Rust + CLI + Arrow/Polars/DuckDB Python checks
+cargo clippy --workspace --all-targets -- -D warnings
+RUSTFLAGS="-D warnings" cargo test
+.venv/bin/pytest -v tests/test_engine.py
+
+# Live SM 80+ GPU qualification (NVRTC parity + compute-sanitizer)
+python3 tools/gpu_fleet.py probe --hosts ai-beast,erebus
+python3 tools/gpu_fleet.py run --hosts ai-beast,erebus
 ```

@@ -2,17 +2,28 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [workspace]
-members = ["crates/core", "crates/cuda", "crates/python"]
-default-members = ["crates/core", "crates/cuda"]
+members = ["crates/core", "crates/cuda", "crates/cli", "crates/python"]
+default-members = ["crates/core", "crates/cuda", "crates/cli"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85.0"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+arrow-array = { version = "60", features = ["ffi"] }
+arrow-buffer = "60"
+arrow-data = { version = "60", features = ["ffi"] }
+arrow-schema = { version = "60", features = ["ffi"] }
+clap = { version = "4", features = ["derive"] }
+geo = "0.34"
 libloading = "0.8"
+nalgebra = "0.35"
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd"] }
+petgraph = "0.8"
 rayon = "1.10"
+rstar = "0.14"
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

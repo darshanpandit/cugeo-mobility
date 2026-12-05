@@ -21,6 +21,7 @@
 use crate::buffer::{TrajectoryBuffer, TrajectorySlice};
 use crate::error::{ErrorCode, MobilityError, Result};
 use crate::geodesy::{bearing_deg, distance_m, CoordMode, WGS84_MEAN_RADIUS_M};
+use nalgebra::{Matrix2, RowVector2, Vector2};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -179,6 +180,21 @@ pub fn clean_speed_outliers(
     Ok((cleaned, flat_mask))
 }
 
+#[inline]
+fn cv_transition_and_noise(dt: f64, q_var: f64) -> (Matrix2<f64>, Matrix2<f64>) {
+    let dt2 = dt * dt;
+    let dt3 = dt2 * dt;
+    let dt4 = dt2 * dt2;
+    let f = Matrix2::new(1.0, dt, 0.0, 1.0);
+    let q = Matrix2::new(
+        0.25 * q_var * dt4,
+        0.5 * q_var * dt3,
+        0.5 * q_var * dt3,
+        q_var * dt2,
+    );
+    (f, q)
+}
+
 fn smooth_slice_kalman_rts(
     slice: TrajectorySlice<'_>,
     mode: CoordMode,
@@ -200,21 +216,15 @@ fn smooth_slice_kalman_rts(
         CoordMode::Wgs84Sphere | CoordMode::Wgs84Ellipsoid => lat0.to_radians().cos(),
     };
 
-    let mut ws_x = vec![0.0; len];
-    let mut ws_vx = vec![0.0; len];
-    let mut ws_y = vec![0.0; len];
-    let mut ws_vy = vec![0.0; len];
-    let mut ws_p00 = vec![0.0; len];
-    let mut ws_p01 = vec![0.0; len];
-    let mut ws_p11 = vec![0.0; len];
+    let mut filt_x = Vec::with_capacity(len);
+    let mut filt_y = Vec::with_capacity(len);
+    let mut filt_p = Vec::with_capacity(len);
 
     let (zx0, zy0) = to_tangent_enu(mode, lon0, lat0, cos_lat0, slice.x[0], slice.y[0]);
     let (zx1, zy1) = to_tangent_enu(mode, lon0, lat0, cos_lat0, slice.x[1], slice.y[1]);
     let raw_dt1 = span_seconds(slice.t_ns[0], slice.t_ns[1]);
 
-    let mut fx = zx0;
-    let mut fy = zy0;
-    let (mut fvx, mut fvy, mut p11) = if raw_dt1 >= INIT_VEL_MIN_DT_S {
+    let (vx0, vy0, p11_0) = if raw_dt1 >= INIT_VEL_MIN_DT_S {
         (
             (zx1 - zx0) / raw_dt1,
             (zy1 - zy0) / raw_dt1,
@@ -223,142 +233,76 @@ fn smooth_slice_kalman_rts(
     } else {
         (0.0, 0.0, INIT_VEL_PRIOR_SCALE * (r_var + q_var))
     };
-    let mut p00 = r_var;
-    let mut p01 = 0.0;
 
-    ws_x[0] = fx;
-    ws_vx[0] = fvx;
-    ws_y[0] = fy;
-    ws_vy[0] = fvy;
-    ws_p00[0] = p00;
-    ws_p01[0] = p01;
-    ws_p11[0] = p11;
+    let h = RowVector2::new(1.0, 0.0);
+    let eye = Matrix2::<f64>::identity();
+
+    let mut state_x = Vector2::new(zx0, vx0);
+    let mut state_y = Vector2::new(zy0, vy0);
+    let mut cov = Matrix2::new(r_var, 0.0, 0.0, p11_0);
+
+    filt_x.push(state_x);
+    filt_y.push(state_y);
+    filt_p.push(cov);
 
     for k in 1..len {
-        let dt_raw = span_seconds(slice.t_ns[k - 1], slice.t_ns[k]);
-        let dt = if dt_raw > MIN_KALMAN_DT_S {
-            dt_raw
-        } else {
-            MIN_KALMAN_DT_S
-        };
-        let dt2 = dt * dt;
-        let dt3 = dt2 * dt;
-        let dt4 = dt2 * dt2;
+        let dt = span_seconds(slice.t_ns[k - 1], slice.t_ns[k]).max(MIN_KALMAN_DT_S);
+        let (f, q) = cv_transition_and_noise(dt, q_var);
 
-        let q00 = 0.25 * q_var * dt4;
-        let q01 = 0.5 * q_var * dt3;
-        let q11 = q_var * dt2;
-
-        let px_pred = fx + dt * fvx;
-        let pvx_pred = fvx;
-        let py_pred = fy + dt * fvy;
-        let pvy_pred = fvy;
-
-        let pp00 = p00 + 2.0 * dt * p01 + dt2 * p11 + q00;
-        let pp01 = p01 + dt * p11 + q01;
-        let pp11 = p11 + q11;
+        let pred_x = f * state_x;
+        let pred_y = f * state_y;
+        let p_pred = f * cov * f.transpose() + q;
 
         let (zx, zy) = to_tangent_enu(mode, lon0, lat0, cos_lat0, slice.x[k], slice.y[k]);
 
-        let s = pp00 + r_var;
-        let inv_s = 1.0 / s;
-        let k0 = pp00 * inv_s;
-        let k1 = pp01 * inv_s;
-        let alpha = r_var * inv_s;
+        let s = p_pred[(0, 0)] + r_var;
+        let k_gain = p_pred.column(0) / s;
 
-        let innov_x = zx - px_pred;
-        let innov_y = zy - py_pred;
-        fx = px_pred + k0 * innov_x;
-        fvx = pvx_pred + k1 * innov_x;
-        fy = py_pred + k0 * innov_y;
-        fvy = pvy_pred + k1 * innov_y;
+        state_x = pred_x + k_gain * (zx - (h * pred_x)[0]);
+        state_y = pred_y + k_gain * (zy - (h * pred_y)[0]);
 
-        p00 = alpha * pp00;
-        p01 = alpha * pp01;
-        let next_p11 = pp11 - k1 * pp01;
-        p11 = if next_p11 > 0.0 { next_p11 } else { 0.0 };
+        // Joseph-form update guarantees symmetry and positive semi-definiteness.
+        let i_kh = eye - k_gain * h;
+        cov = i_kh * p_pred * i_kh.transpose() + (k_gain * k_gain.transpose()) * r_var;
 
-        ws_x[k] = fx;
-        ws_vx[k] = fvx;
-        ws_y[k] = fy;
-        ws_vy[k] = fvy;
-        ws_p00[k] = p00;
-        ws_p01[k] = p01;
-        ws_p11[k] = p11;
+        filt_x.push(state_x);
+        filt_y.push(state_y);
+        filt_p.push(cov);
     }
 
     let mut out_x = vec![0.0; len];
     let mut out_y = vec![0.0; len];
-    let mut sx = fx;
-    let mut svx = fvx;
-    let mut sy = fy;
-    let mut svy = fvy;
-    let (tx, ty) = from_tangent_enu(mode, lon0, lat0, cos_lat0, sx, sy);
+    let mut smooth_x = state_x;
+    let mut smooth_y = state_y;
+    let (tx, ty) = from_tangent_enu(mode, lon0, lat0, cos_lat0, smooth_x[0], smooth_y[0]);
     out_x[len - 1] = tx;
     out_y[len - 1] = ty;
 
     for k in (0..(len - 1)).rev() {
-        let cur_fx = ws_x[k];
-        let cur_fvx = ws_vx[k];
-        let cur_fy = ws_y[k];
-        let cur_fvy = ws_vy[k];
-        let cur_p00 = ws_p00[k];
-        let cur_p01 = ws_p01[k];
-        let cur_p11 = ws_p11[k];
+        let cur_fx = filt_x[k];
+        let cur_fy = filt_y[k];
+        let cur_p = filt_p[k];
 
-        let dt_raw = span_seconds(slice.t_ns[k], slice.t_ns[k + 1]);
-        let dt = if dt_raw > MIN_KALMAN_DT_S {
-            dt_raw
+        let dt = span_seconds(slice.t_ns[k], slice.t_ns[k + 1]).max(MIN_KALMAN_DT_S);
+        let (f, q) = cv_transition_and_noise(dt, q_var);
+
+        let pred_x = f * cur_fx;
+        let pred_y = f * cur_fy;
+        let p_pred = f * cur_p * f.transpose() + q;
+
+        if let Some(p_pred_inv) = (p_pred.determinant() > 0.0)
+            .then(|| p_pred.try_inverse())
+            .flatten()
+        {
+            let g = cur_p * f.transpose() * p_pred_inv;
+            smooth_x = cur_fx + g * (smooth_x - pred_x);
+            smooth_y = cur_fy + g * (smooth_y - pred_y);
         } else {
-            MIN_KALMAN_DT_S
-        };
-        let dt2 = dt * dt;
-        let dt3 = dt2 * dt;
-        let dt4 = dt2 * dt2;
-
-        let q00 = 0.25 * q_var * dt4;
-        let q01 = 0.5 * q_var * dt3;
-        let q11 = q_var * dt2;
-
-        let px_pred = cur_fx + dt * cur_fvx;
-        let pvx_pred = cur_fvx;
-        let py_pred = cur_fy + dt * cur_fvy;
-        let pvy_pred = cur_fvy;
-
-        let pp00 = cur_p00 + 2.0 * dt * cur_p01 + dt2 * cur_p11 + q00;
-        let pp01 = cur_p01 + dt * cur_p11 + q01;
-        let pp11 = cur_p11 + q11;
-
-        let det = pp00 * pp11 - pp01 * pp01;
-        if det > 0.0 {
-            let inv_det = 1.0 / det;
-            let c00 = cur_p00 + dt * cur_p01;
-            let c01 = cur_p01;
-            let c10 = cur_p01 + dt * cur_p11;
-            let c11 = cur_p11;
-
-            let g00 = (c00 * pp11 - c01 * pp01) * inv_det;
-            let g01 = (-c00 * pp01 + c01 * pp00) * inv_det;
-            let g10 = (c10 * pp11 - c11 * pp01) * inv_det;
-            let g11 = (-c10 * pp01 + c11 * pp00) * inv_det;
-
-            let dx = sx - px_pred;
-            let dvx = svx - pvx_pred;
-            let dy = sy - py_pred;
-            let dvy = svy - pvy_pred;
-
-            sx = cur_fx + g00 * dx + g01 * dvx;
-            svx = cur_fvx + g10 * dx + g11 * dvx;
-            sy = cur_fy + g00 * dy + g01 * dvy;
-            svy = cur_fvy + g10 * dy + g11 * dvy;
-        } else {
-            sx = cur_fx;
-            svx = cur_fvx;
-            sy = cur_fy;
-            svy = cur_fvy;
+            smooth_x = cur_fx;
+            smooth_y = cur_fy;
         }
 
-        let (ox, oy) = from_tangent_enu(mode, lon0, lat0, cos_lat0, sx, sy);
+        let (ox, oy) = from_tangent_enu(mode, lon0, lat0, cos_lat0, smooth_x[0], smooth_y[0]);
         out_x[k] = ox;
         out_y[k] = oy;
     }

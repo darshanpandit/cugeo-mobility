@@ -8,6 +8,7 @@ pub mod buffer;
 pub mod epr;
 pub mod error;
 pub mod geodesy;
+pub mod io;
 pub mod kalman_ptrail;
 pub mod kinematics;
 pub mod mapmatch;
@@ -19,13 +20,22 @@ pub mod staypoints;
 pub mod trackintel;
 
 pub use arrow_ffi::{
-    ArrowArray, ArrowDeviceArray, ArrowSchema, DeviceTrajectoryDescriptor, ARROW_DEVICE_CPU,
-    ARROW_DEVICE_CUDA,
+    coord_mode_from_str, coord_mode_to_str, export_record_batch_ffi, flows_to_record_batch,
+    import_record_batch_ffi, kinematics_points_to_record_batch, kinematics_summary_to_record_batch,
+    locations_to_record_batch, map_match_to_record_batch, ptrail_points_to_record_batch,
+    ptrail_summary_to_record_batch, record_batch_to_trajectory_buffer, staypoints_to_record_batch,
+    trajectory_buffer_to_record_batch, trips_to_record_batch, ArrowArray, ArrowDeviceArray,
+    ArrowSchema, DeviceTrajectoryDescriptor, FFI_ArrowArray, FFI_ArrowSchema, ARROW_DEVICE_CPU,
+    ARROW_DEVICE_CUDA, COORD_MODE_METADATA_KEY,
 };
 pub use buffer::{TrajectoryBuffer, TrajectorySlice};
 pub use epr::{generate_epr_trajectories, philox4x32_10, EprParams};
 pub use error::{ErrorCode, MobilityError, RefusalClass, Result};
 pub use geodesy::CoordMode;
+pub use io::{
+    read_record_batches_parquet, read_tiles_parquet, read_trajectories_parquet,
+    write_record_batch_parquet, write_trajectories_parquet, ParquetColumnSpec, TileTable,
+};
 pub use kalman_ptrail::{
     clean_speed_outliers, compute_ptrail_features, smooth_kalman_rts, PtrailFeatures,
 };

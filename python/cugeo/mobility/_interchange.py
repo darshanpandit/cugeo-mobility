@@ -1,56 +1,54 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Columnar conversions between CSR trajectory arrays, NumPy, Pandas, GeoPandas, and PyArrow."""
+"""Zero-copy Arrow PyCapsule, Parquet metadata, and NumPy interchange helpers for `cugeo.mobility`."""
 
 from __future__ import annotations
 
 import datetime as _dt
+import math
+import os
 from typing import Any
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from ._errors import ErrorCode, MobilityError
 
+COORD_MODE_METADATA_KEY = b"cugeo.coord_mode"
+
 _CANONICAL_MODES = {
     "planar": "planar",
+    "planar_metres": "planar",
+    "PlanarMetres": "planar",
     "wgs84": "wgs84",
     "sphere": "wgs84",
+    "wgs84_sphere": "wgs84",
+    "Wgs84Sphere": "wgs84",
     "ellipsoid": "wgs84_ellipsoid",
     "wgs84_ellipsoid": "wgs84_ellipsoid",
+    "Wgs84Ellipsoid": "wgs84_ellipsoid",
 }
 
 
-def normalize_coord_mode(coord_mode: str | None, crs: Any = None) -> tuple[str, Any]:
-    """Resolve `coord_mode` (`'planar'`, `'wgs84'`, `'wgs84_ellipsoid'`) and companion CRS metadata."""
-    if coord_mode is not None:
-        if coord_mode not in _CANONICAL_MODES:
-            raise MobilityError(
-                ErrorCode.InvalidParameter,
-                f"coord_mode must be 'planar', 'wgs84', or 'wgs84_ellipsoid', got {coord_mode!r}",
-            )
-        mode = _CANONICAL_MODES[coord_mode]
-        if crs is None and mode in ("wgs84", "wgs84_ellipsoid"):
-            crs = "EPSG:4326"
-        return mode, crs
-
-    if crs is not None:
-        from pyproj import CRS
-
-        parsed = CRS.from_user_input(crs)
-        mode = "wgs84" if parsed.is_geographic else "planar"
-        return mode, parsed
-
-    return "wgs84", "EPSG:4326"
+def normalize_coord_mode(coord_mode: str) -> str:
+    """Resolve `coord_mode` aliases to canonical `'planar'`, `'wgs84'`, or `'wgs84_ellipsoid'`."""
+    if not isinstance(coord_mode, str) or coord_mode not in _CANONICAL_MODES:
+        raise MobilityError(
+            ErrorCode.InvalidParameter,
+            f"coord_mode must be 'planar', 'wgs84', or 'wgs84_ellipsoid', got {coord_mode!r}",
+        )
+    return _CANONICAL_MODES[coord_mode]
 
 
-def duration_to_ns(duration_seconds_or_td: float | int | _dt.timedelta | Any) -> int:
-    """Convert seconds (`float`/`int`), `datetime.timedelta`, or `pandas.Timedelta` into integer nanoseconds."""
-    import pandas as pd
-
-    if isinstance(duration_seconds_or_td, pd.Timedelta):
-        return int(duration_seconds_or_td.as_unit("ns").value)
+def duration_to_ns(duration_seconds_or_td: float | int | _dt.timedelta | np.timedelta64) -> int:
+    """Convert seconds (`float`/`int`), `datetime.timedelta`, or `np.timedelta64` into integer nanoseconds."""
+    if isinstance(duration_seconds_or_td, bool):
+        raise MobilityError(ErrorCode.InvalidParameter, "duration must be numeric or timedelta, not bool")
     if isinstance(duration_seconds_or_td, np.timedelta64):
+        if np.isnat(duration_seconds_or_td):
+            raise MobilityError(ErrorCode.NonPositiveThreshold, "duration cannot be NaT")
         return int(duration_seconds_or_td.astype("timedelta64[ns]").astype(np.int64))
     if isinstance(duration_seconds_or_td, _dt.timedelta):
         return (
@@ -58,51 +56,93 @@ def duration_to_ns(duration_seconds_or_td: float | int | _dt.timedelta | Any) ->
             + duration_seconds_or_td.microseconds * 1_000
         )
     val = float(duration_seconds_or_td)
-    if not np.isfinite(val):
-        raise MobilityError(ErrorCode.NonPositiveThreshold, f"duration must be finite, got {duration_seconds_or_td!r}")
+    if not math.isfinite(val):
+        raise MobilityError(
+            ErrorCode.NonPositiveThreshold,
+            f"duration must be finite, got {duration_seconds_or_td!r}",
+        )
     ns = int(round(val * 1_000_000_000.0))
     if ns == 0 and val < 0.0:
         return -1
     return ns
 
 
-def timestamps_to_ns(values: Any) -> np.ndarray:
-    """Convert epoch nanosecond integers or datetime-like sequences to 1D contiguous `int64` nanoseconds."""
-    import pandas as pd
+def timestamp_to_ns(value: int | float | _dt.datetime | np.datetime64) -> int:
+    """Convert a scalar epoch-nanosecond integer, `datetime.datetime`, or `np.datetime64` into `int` nanoseconds."""
+    if isinstance(value, bool):
+        raise MobilityError(ErrorCode.InvalidParameter, "timestamp cannot be bool")
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, np.datetime64):
+        if np.isnat(value):
+            raise MobilityError(ErrorCode.InvalidParameter, "timestamp cannot be NaT")
+        return int(value.astype("datetime64[ns]").astype(np.int64))
+    if isinstance(value, _dt.datetime):
+        dt_utc = (
+            value.astimezone(_dt.timezone.utc)
+            if value.tzinfo is not None
+            else value.replace(tzinfo=_dt.timezone.utc)
+        )
+        delta = dt_utc - _dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc)
+        return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
+    raise MobilityError(
+        ErrorCode.InvalidParameter,
+        f"unsupported timestamp type {type(value).__name__}; expected int, datetime, or np.datetime64",
+    )
 
-    if isinstance(values, np.ndarray) and np.issubdtype(values.dtype, np.integer):
+
+def _arrow_array_from_any(values: Any) -> pa.Array | pa.ChunkedArray | None:
+    if isinstance(values, (pa.Array, pa.ChunkedArray)):
+        return values
+    if hasattr(values, "__arrow_c_array__") and not isinstance(values, (pa.Table, pa.RecordBatch)):
+        return pa.array(values)
+    return None
+
+
+def timestamps_to_ns(values: Any) -> np.ndarray:
+    """Convert 1D integer nanoseconds, Arrow timestamp arrays, `datetime64`, or `datetime` sequences to `int64` ns."""
+    arrow_arr = _arrow_array_from_any(values)
+    if arrow_arr is not None:
+        if arrow_arr.null_count > 0:
+            raise MobilityError(ErrorCode.InvalidParameter, "timestamp column contains null values")
+        if pa.types.is_integer(arrow_arr.type):
+            return np.ascontiguousarray(arrow_arr.cast(pa.int64()).to_numpy(zero_copy_only=False), dtype=np.int64)
+        if pa.types.is_timestamp(arrow_arr.type):
+            target = pa.timestamp("ns", tz="UTC") if arrow_arr.type.tz is not None else pa.timestamp("ns")
+            ns_arr = arrow_arr.cast(target).cast(pa.int64())
+            return np.ascontiguousarray(ns_arr.to_numpy(zero_copy_only=False), dtype=np.int64)
+        raise MobilityError(
+            ErrorCode.InvalidParameter,
+            f"unsupported Arrow timestamp dtype {arrow_arr.type}; expected integer or timestamp",
+        )
+
+    if isinstance(values, np.ndarray):
         if values.ndim != 1:
             raise MobilityError(ErrorCode.InvalidParameter, f"timestamps must be 1D, got {values.ndim}D")
-        return np.ascontiguousarray(values, dtype=np.int64)
-    if isinstance(values, pd.Series) and pd.api.types.is_integer_dtype(values.dtype):
-        if values.isna().any():
-            raise MobilityError(ErrorCode.InvalidParameter, "timestamp column contains null values")
-        return np.ascontiguousarray(values.to_numpy(dtype=np.int64), dtype=np.int64)
-    if isinstance(values, (list, tuple)) and (len(values) == 0 or isinstance(values[0], (int, np.integer))):
-        return np.ascontiguousarray(np.asarray(values, dtype=np.int64), dtype=np.int64)
+        if np.issubdtype(values.dtype, np.integer):
+            return np.ascontiguousarray(values, dtype=np.int64)
+        if np.issubdtype(values.dtype, np.datetime64):
+            if np.isnat(values).any():
+                raise MobilityError(ErrorCode.InvalidParameter, "timestamp column contains NaT values")
+            return np.ascontiguousarray(values.astype("datetime64[ns]").astype(np.int64), dtype=np.int64)
 
-    idx = pd.DatetimeIndex(values)
-    if idx.isna().any():
-        raise MobilityError(ErrorCode.InvalidParameter, "timestamp column contains NaT/null values")
-    if idx.tz is not None:
-        idx = idx.tz_convert("UTC").tz_localize(None)
-    return np.ascontiguousarray(idx.as_unit("ns").asi8, dtype=np.int64)
-
-
-def ns_to_datetime_series(t_ns: np.ndarray, *, utc: bool = False) -> Any:
-    """Convert `int64` epoch nanoseconds to a `pandas.Series` of `datetime64[ns]` (or UTC-aware)."""
-    import pandas as pd
-
-    dt = pd.to_datetime(np.asarray(t_ns, dtype=np.int64), unit="ns", utc=utc)
-    return pd.Series(dt)
+    seq = list(values)
+    if not seq:
+        return np.empty(0, dtype=np.int64)
+    if any(v is None for v in seq):
+        raise MobilityError(ErrorCode.InvalidParameter, "timestamp column contains null values")
+    if isinstance(seq[0], (int, np.integer)) and not isinstance(seq[0], bool):
+        return np.ascontiguousarray(np.asarray(seq, dtype=np.int64), dtype=np.int64)
+    return np.ascontiguousarray([timestamp_to_ns(v) for v in seq], dtype=np.int64)
 
 
 def floats_to_f64(values: Any, name: str) -> np.ndarray:
-    """Convert 1D coordinate sequences to contiguous `float64`, preserving `NaN` for downstream domain checks."""
-    import pandas as pd
-
-    if isinstance(values, pd.Series) and values.isna().any():
-        return np.ascontiguousarray(values.to_numpy(dtype=np.float64, na_value=np.nan), dtype=np.float64)
+    """Convert 1D numeric sequences, NumPy arrays, or Arrow/Polars arrays to contiguous `float64`."""
+    arrow_arr = _arrow_array_from_any(values)
+    if arrow_arr is not None:
+        if arrow_arr.null_count > 0:
+            raise MobilityError(ErrorCode.InvalidParameter, f"{name} contains null values")
+        return np.ascontiguousarray(arrow_arr.cast(pa.float64()).to_numpy(zero_copy_only=False), dtype=np.float64)
     try:
         arr = np.asarray(values, dtype=np.float64)
     except (TypeError, ValueError) as exc:
@@ -113,11 +153,12 @@ def floats_to_f64(values: Any, name: str) -> np.ndarray:
 
 
 def ids_to_i64(values: Any, name: str = "traj_id") -> np.ndarray:
-    """Convert 1D trajectory, offset, or location identifier sequences to contiguous `int64`."""
-    import pandas as pd
-
-    if isinstance(values, pd.Series) and values.isna().any():
-        raise MobilityError(ErrorCode.InvalidParameter, f"{name} contains null values")
+    """Convert 1D integer sequences, NumPy arrays, or Arrow/Polars arrays to contiguous `int64`."""
+    arrow_arr = _arrow_array_from_any(values)
+    if arrow_arr is not None:
+        if arrow_arr.null_count > 0:
+            raise MobilityError(ErrorCode.InvalidParameter, f"{name} contains null values")
+        return np.ascontiguousarray(arrow_arr.cast(pa.int64()).to_numpy(zero_copy_only=False), dtype=np.int64)
     try:
         arr = np.asarray(values, dtype=np.int64)
     except (TypeError, ValueError) as exc:
@@ -127,57 +168,36 @@ def ids_to_i64(values: Any, name: str = "traj_id") -> np.ndarray:
     return np.ascontiguousarray(arr, dtype=np.int64)
 
 
-def rows_to_csr(
-    row_traj_ids: np.ndarray,
-    x: np.ndarray,
-    y: np.ndarray,
-    t_ns: np.ndarray,
-    *,
-    sort_rows: bool = True,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Pack row-oriented `(traj_id, x, y, t_ns)` arrays into segmented CSR `(offsets, x, y, t_ns, traj_ids)`."""
-    n = len(row_traj_ids)
-    if len(x) != n or len(y) != n or len(t_ns) != n:
-        raise MobilityError(
-            ErrorCode.LengthMismatch,
-            f"row_traj_ids ({n}), x ({len(x)}), y ({len(y)}), and t_ns ({len(t_ns)}) must have identical length",
-        )
-    if n == 0:
-        return (
-            np.zeros(1, dtype=np.int64),
-            np.empty(0, dtype=np.float64),
-            np.empty(0, dtype=np.float64),
-            np.empty(0, dtype=np.int64),
-            np.empty(0, dtype=np.int64),
-        )
-
-    if sort_rows:
-        # Stable lexicographic order on (traj_id, t_ns, original_row) matching Rust's slice::sort_by_key.
-        order = np.lexsort((np.arange(n, dtype=np.int64), t_ns, row_traj_ids))
-    else:
-        # Group contiguous runs or stable-group by traj_id without reordering within-trajectory timestamps.
-        order = np.argsort(row_traj_ids, kind="stable")
-
-    stids = row_traj_ids[order]
-    sx = np.ascontiguousarray(x[order], dtype=np.float64)
-    sy = np.ascontiguousarray(y[order], dtype=np.float64)
-    st = np.ascontiguousarray(t_ns[order], dtype=np.int64)
-
-    breaks = np.flatnonzero(stids[1:] != stids[:-1]) + 1
-    offsets = np.empty(len(breaks) + 2, dtype=np.int64)
-    offsets[0] = 0
-    offsets[1:-1] = breaks
-    offsets[-1] = n
-    traj_ids = np.ascontiguousarray(stids[offsets[:-1]], dtype=np.int64)
-    return offsets, sx, sy, st, traj_ids
+def capsule_to_table(capsule: Any) -> pa.Table:
+    """Zero-copy import of a Rust `PyArrowTableWrapper` PyCapsule into a `pyarrow.Table`."""
+    return pa.Table.from_batches([pa.record_batch(capsule)])
 
 
-def csr_row_traj_ids(traj_offsets: np.ndarray, traj_ids: np.ndarray) -> np.ndarray:
-    """Expand per-trajectory `traj_ids` to per-point row identifiers using CSR `traj_offsets`."""
-    if len(traj_ids) == 0:
-        return np.empty(0, dtype=np.int64)
-    counts = np.diff(traj_offsets)
-    return np.repeat(traj_ids, counts)
+def as_arrow_table(data: Any) -> pa.Table:
+    """Convert any Arrow PyCapsule producer (`pa.Table`, `pl.DataFrame`, `duckdb` relation, dict) to `pa.Table`."""
+    if isinstance(data, pa.Table):
+        return data
+    if isinstance(data, pa.RecordBatch):
+        return pa.Table.from_batches([data])
+    if isinstance(data, dict):
+        return pa.table(data)
+    if hasattr(data, "__arrow_c_stream__") or hasattr(data, "__arrow_c_array__"):
+        return pa.table(data)
+    raise MobilityError(
+        ErrorCode.InvalidParameter,
+        f"expected Arrow-compatible table (PyArrow, Polars, DuckDB, or dict), got {type(data).__name__}",
+    )
+
+
+def read_parquet_coord_mode(path: str | os.PathLike[str]) -> str:
+    """Read `cugeo.coord_mode` schema metadata from a Parquet header if present, defaulting to `'wgs84'`."""
+    try:
+        meta = pq.read_schema(os.fspath(path)).metadata
+        if meta and COORD_MODE_METADATA_KEY in meta:
+            return normalize_coord_mode(meta[COORD_MODE_METADATA_KEY].decode("utf-8"))
+    except Exception:
+        pass
+    return "wgs84"
 
 
 def encode_discrete_locations(

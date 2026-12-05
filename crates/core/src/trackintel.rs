@@ -24,6 +24,7 @@ use crate::geodesy::{
     distance_m, CoordMode, WGS84_FLATTENING, WGS84_SEMI_MAJOR_M,
 };
 use crate::staypoints::StayPoint;
+use rstar::{PointDistance, RTree, RTreeObject, AABB};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
@@ -156,350 +157,165 @@ pub fn generate_triplegs_with_gap(
     TrajectoryBuffer::new(out_offsets, out_x, out_y, out_t, Some(out_ids), buf.coord_mode())
 }
 
-#[derive(Clone)]
-enum SpatialIndex {
-    PlanarGrid {
-        min_x: f64,
-        min_y: f64,
-        cell_m: f64,
-        buckets: HashMap<(i64, i64), Vec<usize>>,
-    },
-    GeodeticGrid {
-        cell_lat_deg: f64,
-        max_row: i64,
-        epsilon_m: f64,
-        buckets: HashMap<(i64, i64), Vec<usize>>,
-    },
-    SortedX {
-        order: Vec<usize>,
-        x_sorted: Vec<f64>,
-        band_x: f64,
-    },
+#[derive(Debug, Clone, Copy)]
+struct IndexedPoint {
+    idx: usize,
+    x: f64,
+    y: f64,
+}
+
+impl RTreeObject for IndexedPoint {
+    type Envelope = AABB<[f64; 2]>;
+
+    #[inline]
+    fn envelope(&self) -> Self::Envelope {
+        AABB::from_point([self.x, self.y])
+    }
+}
+
+impl PointDistance for IndexedPoint {
+    #[inline]
+    fn distance_2(&self, point: &[f64; 2]) -> f64 {
+        let dx = self.x - point[0];
+        let dy = self.y - point[1];
+        dx * dx + dy * dy
+    }
 }
 
 #[inline]
-fn geodetic_lon_buckets_for_row(row: i64, cell_lat_deg: f64, epsilon_m: f64) -> i64 {
-    if cell_lat_deg >= 90.0 {
-        return 1;
-    }
-    let lo_deg = (-90.0 + (row - 1) as f64 * cell_lat_deg).clamp(-90.0, 90.0);
-    let hi_deg = (-90.0 + (row + 2) as f64 * cell_lat_deg).clamp(-90.0, 90.0);
-    let max_abs_lat = lo_deg.abs().max(hi_deg.abs());
-    if max_abs_lat >= 89.0 {
-        return 1;
-    }
-    let cos_lat = max_abs_lat.to_radians().cos();
-    let sin_half_dlon_bound = epsilon_m / (2.0 * MIN_GEODETIC_RADIUS_M * cos_lat);
-    if sin_half_dlon_bound >= 0.99 {
-        return 1;
-    }
-    let max_dlon_deg = 2.0 * sin_half_dlon_bound.asin().to_degrees() * 1.01;
-    if max_dlon_deg >= 120.0 || max_dlon_deg <= 0.0 {
-        return 1;
-    }
-    let nx = (360.0 / max_dlon_deg).floor() as i64;
-    nx.max(1)
-}
-
-#[inline]
-fn geodetic_lon_bucket(lon_deg: f64, nx: i64) -> i64 {
-    if nx <= 1 {
-        return 0;
-    }
+fn normalize_lon_360(lon_deg: f64) -> f64 {
     let norm = lon_deg.rem_euclid(360.0);
-    (((norm / 360.0) * nx as f64).floor() as i64).rem_euclid(nx)
+    if norm >= 360.0 {
+        0.0
+    } else {
+        norm
+    }
+}
+
+struct SpatialIndex {
+    mode: CoordMode,
+    epsilon_m: f64,
+    tree: RTree<IndexedPoint>,
 }
 
 impl SpatialIndex {
     fn build(mode: CoordMode, staypoints: &[StayPoint], epsilon_m: f64, indices: &[usize]) -> Self {
-        match mode {
-            CoordMode::PlanarMetres => {
-                let mut min_x = f64::INFINITY;
-                let mut max_x = f64::NEG_INFINITY;
-                let mut min_y = f64::INFINITY;
-                let mut max_y = f64::NEG_INFINITY;
-                for &i in indices {
-                    let sp = &staypoints[i];
-                    min_x = min_x.min(sp.x);
-                    max_x = max_x.max(sp.x);
-                    min_y = min_y.min(sp.y);
-                    max_y = max_y.max(sp.y);
-                }
-                let cell_m = epsilon_m * 1.01;
-                let span_x = (max_x - min_x) / cell_m;
-                let span_y = (max_y - min_y) / cell_m;
-                if cell_m > 0.0 && span_x.is_finite() && span_y.is_finite() && span_x <= 1.0e12 && span_y <= 1.0e12 {
-                    let mut buckets: HashMap<(i64, i64), Vec<usize>> =
-                        HashMap::with_capacity(indices.len());
-                    for &i in indices {
-                        let cx = ((staypoints[i].x - min_x) / cell_m).floor() as i64;
-                        let cy = ((staypoints[i].y - min_y) / cell_m).floor() as i64;
-                        buckets.entry((cx, cy)).or_default().push(i);
-                    }
-                    Self::PlanarGrid {
-                        min_x,
-                        min_y,
-                        cell_m,
-                        buckets,
-                    }
-                } else {
-                    let mut order = indices.to_vec();
-                    order.sort_by(|&a, &b| staypoints[a].x.total_cmp(&staypoints[b].x));
-                    let x_sorted = order.iter().map(|&i| staypoints[i].x).collect();
-                    Self::SortedX {
-                        order,
-                        x_sorted,
-                        band_x: epsilon_m,
-                    }
-                }
-            }
-            CoordMode::Wgs84Sphere | CoordMode::Wgs84Ellipsoid => {
-                let cell_lat_deg = (epsilon_m / MIN_GEODETIC_RADIUS_M).to_degrees() * 1.01;
-                if cell_lat_deg >= 1.0e-10 {
-                    let max_row = if cell_lat_deg >= 180.0 {
-                        0
+        let is_geodetic = matches!(mode, CoordMode::Wgs84Sphere | CoordMode::Wgs84Ellipsoid);
+        let pts: Vec<IndexedPoint> = indices
+            .iter()
+            .map(|&idx| {
+                let sp = &staypoints[idx];
+                IndexedPoint {
+                    idx,
+                    x: if is_geodetic {
+                        normalize_lon_360(sp.x)
                     } else {
-                        (180.0 / cell_lat_deg).floor() as i64
-                    };
-                    let mut buckets: HashMap<(i64, i64), Vec<usize>> =
-                        HashMap::with_capacity(indices.len());
-                    for &i in indices {
-                        let sp = &staypoints[i];
-                        let cy = if cell_lat_deg >= 180.0 {
-                            0
-                        } else {
-                            (((sp.y + 90.0) / cell_lat_deg).floor() as i64).clamp(0, max_row)
-                        };
-                        let nx = geodetic_lon_buckets_for_row(cy, cell_lat_deg, epsilon_m);
-                        let cx = geodetic_lon_bucket(sp.x, nx);
-                        buckets.entry((cx, cy)).or_default().push(i);
-                    }
-                    Self::GeodeticGrid {
-                        cell_lat_deg,
-                        max_row,
-                        epsilon_m,
-                        buckets,
-                    }
-                } else {
-                    let mut order = indices.to_vec();
-                    order.sort_by(|&a, &b| staypoints[a].y.total_cmp(&staypoints[b].y));
-                    let x_sorted = order.iter().map(|&i| staypoints[i].y).collect();
-                    Self::SortedX {
-                        order,
-                        x_sorted,
-                        band_x: cell_lat_deg.max(1.0e-15),
-                    }
+                        sp.x
+                    },
+                    y: sp.y,
                 }
-            }
+            })
+            .collect();
+        Self {
+            mode,
+            epsilon_m,
+            tree: RTree::bulk_load(pts),
         }
     }
 
     fn visit_candidates(&self, staypoints: &[StayPoint], q: usize, mut f: impl FnMut(usize) -> bool) {
         let sp = &staypoints[q];
-        match self {
-            Self::PlanarGrid {
-                min_x,
-                min_y,
-                cell_m,
-                buckets,
-            } => {
-                let cx = ((sp.x - *min_x) / *cell_m).floor() as i64;
-                let cy = ((sp.y - *min_y) / *cell_m).floor() as i64;
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        if let Some(cell) = buckets.get(&(cx + dx, cy + dy)) {
-                            for &cand in cell {
-                                if !f(cand) {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Self::GeodeticGrid {
-                cell_lat_deg,
-                max_row,
-                epsilon_m,
-                buckets,
-            } => {
-                let cy = if *cell_lat_deg >= 180.0 {
-                    0
-                } else {
-                    (((sp.y + 90.0) / *cell_lat_deg).floor() as i64).clamp(0, *max_row)
-                };
-                let lo_row = (cy - 1).max(0);
-                let hi_row = (cy + 1).min(*max_row);
-                for ry in lo_row..=hi_row {
-                    let nx = geodetic_lon_buckets_for_row(ry, *cell_lat_deg, *epsilon_m);
-                    let cx = geodetic_lon_bucket(sp.x, nx);
-                    let mut cols = [0_i64; 3];
-                    let num_cols = if nx <= 3 {
-                        for (c, slot) in cols.iter_mut().enumerate().take(nx as usize) {
-                            *slot = c as i64;
-                        }
-                        nx as usize
-                    } else {
-                        cols[0] = (cx - 1).rem_euclid(nx);
-                        cols[1] = cx;
-                        cols[2] = (cx + 1).rem_euclid(nx);
-                        3
-                    };
-                    for &rx in &cols[..num_cols] {
-                        if let Some(cell) = buckets.get(&(rx, ry)) {
-                            for &cand in cell {
-                                if !f(cand) {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Self::SortedX {
-                order,
-                x_sorted,
-                band_x,
-            } => {
-                let coord = if x_sorted.is_empty() {
-                    return;
-                } else if order[0] == q {
-                    x_sorted[0]
-                } else {
-                    // `SortedX` stores x for extreme planar spans and y for sub-nanometre geodetic spans;
-                    // identify axis from whether `x_sorted[0] == staypoints[order[0]].x`.
-                    if x_sorted[0].to_bits() == staypoints[order[0]].x.to_bits() {
-                        sp.x
-                    } else {
-                        sp.y
-                    }
-                };
-                let lo = coord - *band_x;
-                let hi = coord + *band_x;
-                let start = x_sorted.partition_point(|&v| v < lo);
-                for pos in start..x_sorted.len() {
-                    if x_sorted[pos] > hi {
-                        break;
-                    }
-                    if !f(order[pos]) {
+        match self.mode {
+            CoordMode::PlanarMetres => {
+                let pad = self.epsilon_m * (1.0 + 1.0e-12) + 1.0e-12;
+                let env = AABB::from_corners(
+                    [
+                        (sp.x - pad).clamp(f64::MIN, f64::MAX),
+                        (sp.y - pad).clamp(f64::MIN, f64::MAX),
+                    ],
+                    [
+                        (sp.x + pad).clamp(f64::MIN, f64::MAX),
+                        (sp.y + pad).clamp(f64::MIN, f64::MAX),
+                    ],
+                );
+                for pt in self.tree.locate_in_envelope_intersecting(env) {
+                    if !f(pt.idx) {
                         return;
                     }
                 }
             }
-        }
-    }
+            CoordMode::Wgs84Sphere | CoordMode::Wgs84Ellipsoid => {
+                let dlat_deg = (self.epsilon_m / MIN_GEODETIC_RADIUS_M).to_degrees() * 1.01 + 1.0e-12;
+                let lat_lo = (sp.y - dlat_deg).max(-90.0);
+                let lat_hi = (sp.y + dlat_deg).min(90.0);
+                let max_abs_lat = sp.y.abs() + dlat_deg;
 
-    fn drain_connected_core_neighbors(
-        &mut self,
-        mode: CoordMode,
-        staypoints: &[StayPoint],
-        u: usize,
-        epsilon_m: f64,
-        comp_label: &mut [i64],
-        queue: &mut VecDeque<usize>,
-    ) {
-        let root = comp_label[u];
-        let sp_u = &staypoints[u];
-        match self {
-            Self::PlanarGrid {
-                min_x,
-                min_y,
-                cell_m,
-                buckets,
-            } => {
-                let cx = ((sp_u.x - *min_x) / *cell_m).floor() as i64;
-                let cy = ((sp_u.y - *min_y) / *cell_m).floor() as i64;
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        if let Some(cell) = buckets.get_mut(&(cx + dx, cy + dy)) {
-                            let mut k = 0;
-                            while k < cell.len() {
-                                let v = cell[k];
-                                if comp_label[v] >= 0 {
-                                    cell.swap_remove(k);
-                                } else if distance_m(mode, sp_u.x, sp_u.y, staypoints[v].x, staypoints[v].y)
-                                    <= epsilon_m
-                                {
-                                    comp_label[v] = root;
-                                    queue.push_back(v);
-                                    cell.swap_remove(k);
-                                } else {
-                                    k += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Self::GeodeticGrid {
-                cell_lat_deg,
-                max_row,
-                epsilon_m: eps_grid,
-                buckets,
-            } => {
-                let cy = if *cell_lat_deg >= 180.0 {
-                    0
+                let dlon_opt = if max_abs_lat >= 89.0 {
+                    None
                 } else {
-                    (((sp_u.y + 90.0) / *cell_lat_deg).floor() as i64).clamp(0, *max_row)
-                };
-                let lo_row = (cy - 1).max(0);
-                let hi_row = (cy + 1).min(*max_row);
-                for ry in lo_row..=hi_row {
-                    let nx = geodetic_lon_buckets_for_row(ry, *cell_lat_deg, *eps_grid);
-                    let cx = geodetic_lon_bucket(sp_u.x, nx);
-                    let mut cols = [0_i64; 3];
-                    let num_cols = if nx <= 3 {
-                        for (c, slot) in cols.iter_mut().enumerate().take(nx as usize) {
-                            *slot = c as i64;
-                        }
-                        nx as usize
+                    let cos_lat = max_abs_lat.to_radians().cos();
+                    let sin_half = self.epsilon_m / (2.0 * MIN_GEODETIC_RADIUS_M * cos_lat);
+                    if sin_half >= 0.99 {
+                        None
                     } else {
-                        cols[0] = (cx - 1).rem_euclid(nx);
-                        cols[1] = cx;
-                        cols[2] = (cx + 1).rem_euclid(nx);
-                        3
-                    };
-                    for &rx in &cols[..num_cols] {
-                        if let Some(cell) = buckets.get_mut(&(rx, ry)) {
-                            let mut k = 0;
-                            while k < cell.len() {
-                                let v = cell[k];
-                                if comp_label[v] >= 0 {
-                                    cell.swap_remove(k);
-                                } else if distance_m(mode, sp_u.x, sp_u.y, staypoints[v].x, staypoints[v].y)
-                                    <= epsilon_m
-                                {
-                                    comp_label[v] = root;
-                                    queue.push_back(v);
-                                    cell.swap_remove(k);
-                                } else {
-                                    k += 1;
+                        let dlon = 2.0 * sin_half.asin().to_degrees() * 1.01 + 1.0e-12;
+                        (dlon < 120.0).then_some(dlon)
+                    }
+                };
+
+                match dlon_opt {
+                    None => {
+                        let env = AABB::from_corners([0.0, lat_lo], [360.0, lat_hi]);
+                        for pt in self.tree.locate_in_envelope_intersecting(env) {
+                            if !f(pt.idx) {
+                                return;
+                            }
+                        }
+                    }
+                    Some(dlon_deg) => {
+                        let lon = normalize_lon_360(sp.x);
+                        let lo = lon - dlon_deg;
+                        let hi = lon + dlon_deg;
+                        if lo < 0.0 {
+                            // Strictly disjoint: `hi < 240 < lo + 360` when `dlon_deg < 120`.
+                            for env in [
+                                AABB::from_corners([0.0, lat_lo], [hi, lat_hi]),
+                                AABB::from_corners([lo + 360.0, lat_lo], [360.0, lat_hi]),
+                            ] {
+                                for pt in self.tree.locate_in_envelope_intersecting(env) {
+                                    if !f(pt.idx) {
+                                        return;
+                                    }
+                                }
+                            }
+                        } else if hi > 360.0 {
+                            // Strictly disjoint: `hi - 360 < 120 < lo` when `dlon_deg < 120`.
+                            for env in [
+                                AABB::from_corners([0.0, lat_lo], [hi - 360.0, lat_hi]),
+                                AABB::from_corners([lo, lat_lo], [360.0, lat_hi]),
+                            ] {
+                                for pt in self.tree.locate_in_envelope_intersecting(env) {
+                                    if !f(pt.idx) {
+                                        return;
+                                    }
+                                }
+                            }
+                        } else {
+                            let env = AABB::from_corners([lo, lat_lo], [hi, lat_hi]);
+                            for pt in self.tree.locate_in_envelope_intersecting(env) {
+                                if !f(pt.idx) {
+                                    return;
                                 }
                             }
                         }
                     }
-                }
-            }
-            Self::SortedX { .. } => {
-                let mut discovered = Vec::new();
-                self.visit_candidates(staypoints, u, |v| {
-                    if comp_label[v] < 0
-                        && distance_m(mode, sp_u.x, sp_u.y, staypoints[v].x, staypoints[v].y) <= epsilon_m
-                    {
-                        discovered.push(v);
-                    }
-                    true
-                });
-                for v in discovered {
-                    comp_label[v] = root;
-                    queue.push_back(v);
                 }
             }
         }
     }
 }
 
-/// Cluster stay-points into canonical `LocationCluster`s via deterministic 2D spatial-grid DBSCAN.
+/// Cluster stay-points into canonical `LocationCluster`s via deterministic R*-tree DBSCAN.
 ///
 /// Errors:
 /// - `ErrorCode::NonPositiveThreshold` if `epsilon_m` is non-finite or `<= 0.0`.
@@ -585,7 +401,6 @@ pub fn cluster_staypoints_dbscan(
 
     // Stage 2: connected components over core-to-core `<= epsilon_m` edges, labeled by minimum core index.
     let core_grid = SpatialIndex::build(mode, staypoints, epsilon_m, &core_indices);
-    let mut unvisited_core_grid = core_grid.clone();
     let mut comp_label = vec![-1_i64; n];
     let mut queue = VecDeque::new();
 
@@ -597,14 +412,16 @@ pub fn cluster_staypoints_dbscan(
         comp_label[root_idx] = root;
         queue.push_back(root_idx);
         while let Some(u) = queue.pop_front() {
-            unvisited_core_grid.drain_connected_core_neighbors(
-                mode,
-                staypoints,
-                u,
-                epsilon_m,
-                &mut comp_label,
-                &mut queue,
-            );
+            let sp_u = &staypoints[u];
+            core_grid.visit_candidates(staypoints, u, |v| {
+                if comp_label[v] < 0
+                    && distance_m(mode, sp_u.x, sp_u.y, staypoints[v].x, staypoints[v].y) <= epsilon_m
+                {
+                    comp_label[v] = root;
+                    queue.push_back(v);
+                }
+                true
+            });
         }
     }
 
@@ -1303,6 +1120,23 @@ mod tests {
                 "Fiji antimeridian cluster center_x must wrap to +-180.0 deg, got {}",
                 clusters[0].center_x
             );
+        }
+
+        // Prime-meridian (`0 / 360 deg` R-tree wrap seam) and polar (`>= 89 deg`) parity against oracle.
+        let seam_and_pole = vec![
+            make_sp(1, -0.000_1, 51.477_9, 0, 10, 0, 1),
+            make_sp(2, 0.000_1, 51.477_9, 0, 10, 0, 1),
+            make_sp(3, 10.0, 89.999_8, 0, 10, 0, 1),
+            make_sp(4, -170.0, 89.999_8, 0, 10, 0, 1),
+        ];
+        for mode in [CoordMode::Wgs84Sphere, CoordMode::Wgs84Ellipsoid] {
+            let (labels, clusters) =
+                cluster_staypoints_dbscan(mode, &seam_and_pole, 60.0, 2).unwrap();
+            let (expected_labels, expected_clusters) =
+                brute_force_dbscan_oracle(mode, &seam_and_pole, 60.0, 2);
+            assert_eq!(labels, expected_labels);
+            assert_eq!(labels, vec![0, 0, 1, 1]);
+            assert_eq!(clusters.len(), expected_clusters.len());
         }
     }
 

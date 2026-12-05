@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Executes cugeo-mobility Rust, NVRTC CUDA binary64 oracle parity, compute-sanitizer, and Python
-# differential oracle checks on self-hosted NVIDIA GPU runners (ai-beast, erebus).
+# Executes cugeo-mobility Rust, NVRTC CUDA binary64 oracle parity, compute-sanitizer, CLI, and
+# Python Arrow/Polars/DuckDB engine checks on self-hosted NVIDIA GPU runners (ai-beast, erebus).
 
 name: Mobility GPU Gate
 
@@ -46,12 +46,12 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Run Rust host unit tests and clippy
+      - name: Run Rust workspace unit tests and clippy
         run: |
           RUSTFLAGS="-D warnings" cargo test
           cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run live CUDA binary64 oracle parity gate
+      - name: Run live CUDA binary64 oracle parity gate (incl. zero-DtoH VRAM pipeline)
         run: |
           flock --timeout 600 /tmp/cugeo-gpu0.lock \
             cargo run --release -p cugeo-mobility-cuda --bin gpu_oracle_gate
@@ -68,13 +68,13 @@ jobs:
             exit 1
           fi
           flock --timeout 600 /tmp/cugeo-gpu0.lock \
-            "$CS_BIN" --tool memcheck --error-exitcode=1 \
+            "$CS_BIN" --tool memcheck --error-exitcode 1 \
             target/release/gpu_oracle_gate
 
-      - name: Build PyO3 wheel and run Python differential oracle suite
+      - name: Build PyO3 wheel and run Arrow/Polars/DuckDB Python test suite
         run: |
           uv venv .venv --clear --python 3.12
-          uv pip install --python .venv/bin/python maturin pytest numpy pandas geopandas shapely pyarrow pyproj movingpandas trackintel
+          uv pip install --python .venv/bin/python maturin pytest numpy pyarrow polars duckdb
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release --manifest-path crates/python/Cargo.toml
           flock --timeout 600 /tmp/cugeo-gpu0.lock \
-            .venv/bin/pytest -v -p no:cacheprovider tests/test_differential_oracle.py
+            .venv/bin/pytest -v -p no:cacheprovider tests/test_engine.py

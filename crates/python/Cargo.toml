@@ -16,6 +16,9 @@ test = false
 doctest = false
 
 [dependencies]
+arrow-array.workspace = true
+arrow-data.workspace = true
+arrow-schema.workspace = true
 cugeo-mobility-core = { path = "../core" }
 cugeo-mobility-cuda = { path = "../cuda" }
 pyo3 = { version = "0.29.2", features = ["extension-module", "abi3-py312"] }

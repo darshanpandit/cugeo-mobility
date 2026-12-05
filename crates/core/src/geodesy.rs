@@ -6,12 +6,15 @@
 //! Units: degrees for geographic longitude/latitude, metres for distances,
 //! degrees in `[0, 360)` clockwise from true north (geodetic) or planar +Y for bearing.
 
+use geo::{Bearing, Distance, Euclidean, Geodesic, Haversine, Point};
 use serde::{Deserialize, Serialize};
 
-/// WGS 84 authalic/mean Earth radius in metres matching PostGIS `ST_DistanceSphere` and `scikit-mobility`.
+/// WGS 84 authalic/mean Earth radius in metres matching PostGIS `ST_DistanceSphere`, `scikit-mobility`, and `geo::Haversine`.
 pub const WGS84_MEAN_RADIUS_M: f64 = 6_371_008.8;
 pub const WGS84_SEMI_MAJOR_M: f64 = 6_378_137.0;
 pub const WGS84_FLATTENING: f64 = 1.0 / 298.257_223_563;
+
+const _: () = assert!(Haversine.radius() == WGS84_MEAN_RADIUS_M);
 
 /// Coordinate interpretation mode for `TrajectoryBuffer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,93 +23,39 @@ pub enum CoordMode {
     PlanarMetres,
     /// Geographic `(lon_deg, lat_deg)` on WGS 84 mean sphere (`R = 6_371_008.8 m`).
     Wgs84Sphere,
-    /// Geographic `(lon_deg, lat_deg)` on WGS 84 ellipsoid via Vincenty/Bowring iteration.
+    /// Geographic `(lon_deg, lat_deg)` on WGS 84 ellipsoid via Karney's geodesic algorithm (`geo::Geodesic`).
     Wgs84Ellipsoid,
 }
 
 /// Great-circle distance in metres on WGS 84 mean sphere; stable for antipodal and sub-millimetre separations.
 #[inline]
 pub fn haversine_m(lon1_deg: f64, lat1_deg: f64, lon2_deg: f64, lat2_deg: f64) -> f64 {
-    let dlat = (lat2_deg - lat1_deg).to_radians();
-    let dlon = (lon2_deg - lon1_deg).to_radians();
-    let lat1 = lat1_deg.to_radians();
-    let lat2 = lat2_deg.to_radians();
-    let sin_dlat = (0.5 * dlat).sin();
-    let sin_dlon = (0.5 * dlon).sin();
-    let a = (sin_dlat * sin_dlat + lat1.cos() * lat2.cos() * sin_dlon * sin_dlon).clamp(0.0, 1.0);
-    2.0 * WGS84_MEAN_RADIUS_M * a.sqrt().asin()
+    Haversine.distance(Point::new(lon1_deg, lat1_deg), Point::new(lon2_deg, lat2_deg))
 }
 
-/// Geodesic distance in metres on the WGS 84 ellipsoid; falls back to `haversine_m` on near-antipodal non-convergence.
+/// Geodesic distance in metres on the WGS 84 ellipsoid via Karney's algorithm (`geo::Geodesic`);
+/// converges everywhere including antipodal pairs.
 #[inline]
-pub fn vincenty_wgs84_m(lon1_deg: f64, lat1_deg: f64, lon2_deg: f64, lat2_deg: f64) -> f64 {
+pub fn geodesic_wgs84_m(lon1_deg: f64, lat1_deg: f64, lon2_deg: f64, lat2_deg: f64) -> f64 {
     if lon1_deg == lon2_deg && lat1_deg == lat2_deg {
         return 0.0;
     }
-    let a = WGS84_SEMI_MAJOR_M;
-    let f = WGS84_FLATTENING;
-    let b = (1.0 - f) * a;
+    Geodesic.distance(Point::new(lon1_deg, lat1_deg), Point::new(lon2_deg, lat2_deg))
+}
 
-    let u1 = ((1.0 - f) * lat1_deg.to_radians().tan()).atan();
-    let u2 = ((1.0 - f) * lat2_deg.to_radians().tan()).atan();
-    let (sin_u1, cos_u1) = u1.sin_cos();
-    let (sin_u2, cos_u2) = u2.sin_cos();
-    let l = (lon2_deg - lon1_deg).to_radians();
-
-    let mut lambda = l;
-    for _ in 0..64 {
-        let (sin_lam, cos_lam) = lambda.sin_cos();
-        let t1 = cos_u2 * sin_lam;
-        let t2 = cos_u1 * sin_u2 - sin_u1 * cos_u2 * cos_lam;
-        let sin_sigma = (t1 * t1 + t2 * t2).sqrt();
-        if sin_sigma == 0.0 {
-            return 0.0;
-        }
-        let cos_sigma = sin_u1 * sin_u2 + cos_u1 * cos_u2 * cos_lam;
-        let sigma = sin_sigma.atan2(cos_sigma);
-        let sin_alpha = cos_u1 * cos_u2 * sin_lam / sin_sigma;
-        let cos2_alpha = 1.0 - sin_alpha * sin_alpha;
-        let cos_2sigma_m = if cos2_alpha.abs() < 1e-15 {
-            0.0
-        } else {
-            cos_sigma - 2.0 * sin_u1 * sin_u2 / cos2_alpha
-        };
-        let c = (f / 16.0) * cos2_alpha * (4.0 + f * (4.0 - 3.0 * cos2_alpha));
-        let prev = lambda;
-        lambda = l
-            + (1.0 - c)
-                * f
-                * sin_alpha
-                * (sigma
-                    + c * sin_sigma
-                        * (cos_2sigma_m + c * cos_sigma * (-1.0 + 2.0 * cos_2sigma_m * cos_2sigma_m)));
-        if (lambda - prev).abs() <= 1e-12 {
-            let u_sq = cos2_alpha * (a * a - b * b) / (b * b);
-            let big_a = 1.0 + u_sq / 16384.0 * (4096.0 + u_sq * (-768.0 + u_sq * (320.0 - 175.0 * u_sq)));
-            let big_b = u_sq / 1024.0 * (256.0 + u_sq * (-128.0 + u_sq * (74.0 - 47.0 * u_sq)));
-            let d_sigma = big_b
-                * sin_sigma
-                * (cos_2sigma_m
-                    + 0.25
-                        * big_b
-                        * (cos_sigma * (-1.0 + 2.0 * cos_2sigma_m * cos_2sigma_m)
-                            - (big_b / 6.0)
-                                * cos_2sigma_m
-                                * (-3.0 + 4.0 * sin_sigma * sin_sigma)
-                                * (-3.0 + 4.0 * cos_2sigma_m * cos_2sigma_m)));
-            return b * big_a * (sigma - d_sigma);
-        }
-    }
-    haversine_m(lon1_deg, lat1_deg, lon2_deg, lat2_deg)
+/// Geodesic distance in metres on the WGS 84 ellipsoid (public compatibility wrapper around [`geodesic_wgs84_m`]).
+#[inline]
+pub fn vincenty_wgs84_m(lon1_deg: f64, lat1_deg: f64, lon2_deg: f64, lat2_deg: f64) -> f64 {
+    geodesic_wgs84_m(lon1_deg, lat1_deg, lon2_deg, lat2_deg)
 }
 
 /// Pairwise distance in metres according to `mode`.
 #[inline]
 pub fn distance_m(mode: CoordMode, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
     match mode {
-        CoordMode::PlanarMetres => (x2 - x1).hypot(y2 - y1),
+        CoordMode::PlanarMetres => Euclidean.distance(Point::new(x1, y1), Point::new(x2, y2)),
         CoordMode::Wgs84Sphere => haversine_m(x1, y1, x2, y2),
-        CoordMode::Wgs84Ellipsoid => vincenty_wgs84_m(x1, y1, x2, y2),
+        CoordMode::Wgs84Ellipsoid => geodesic_wgs84_m(x1, y1, x2, y2),
     }
 }
 
@@ -118,14 +67,9 @@ pub fn bearing_deg(mode: CoordMode, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
     }
     match mode {
         CoordMode::PlanarMetres => (x2 - x1).atan2(y2 - y1).to_degrees().rem_euclid(360.0),
-        CoordMode::Wgs84Sphere | CoordMode::Wgs84Ellipsoid => {
-            let dlon = (x2 - x1).to_radians();
-            let lat1 = y1.to_radians();
-            let lat2 = y2.to_radians();
-            let y = dlon.sin() * lat2.cos();
-            let x = lat1.cos() * lat2.sin() - lat1.sin() * lat2.cos() * dlon.cos();
-            y.atan2(x).to_degrees().rem_euclid(360.0)
-        }
+        CoordMode::Wgs84Sphere | CoordMode::Wgs84Ellipsoid => Haversine
+            .bearing(Point::new(x1, y1), Point::new(x2, y2))
+            .rem_euclid(360.0),
     }
 }
 
@@ -137,4 +81,40 @@ pub fn to_local_enu_m(lon0_deg: f64, lat0_deg: f64, lon_deg: f64, lat_deg: f64) 
     let east = WGS84_MEAN_RADIUS_M * dlon * lat0_deg.to_radians().cos();
     let north = WGS84_MEAN_RADIUS_M * dlat;
     (east, north)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geo_distances_and_bearings_preserve_contracts() {
+        assert_eq!(distance_m(CoordMode::PlanarMetres, 1.0, 2.0, 4.0, 6.0), 5.0);
+        assert_eq!(haversine_m(8.54, 47.37, 8.54, 47.37), 0.0);
+        assert_eq!(vincenty_wgs84_m(8.54, 47.37, 8.54, 47.37), 0.0);
+
+        // NYC to London: Haversine (~5,570,230 m) vs WGS 84 Karney geodesic (~5,585,234 m).
+        let d_hav = haversine_m(-74.006, 40.7128, -0.1278, 51.5074);
+        let d_geo = vincenty_wgs84_m(-74.006, 40.7128, -0.1278, 51.5074);
+        assert!((d_hav - 5_570_229.83).abs() < 1.0);
+        assert!((d_geo - 5_585_233.57).abs() < 1.0);
+        assert_eq!(d_geo, geodesic_wgs84_m(-74.006, 40.7128, -0.1278, 51.5074));
+
+        // Antipodal convergence on WGS 84 ellipsoid (~20,003,931.46 m meridional half-circumference).
+        let d_anti = geodesic_wgs84_m(0.0, 0.0, 180.0, 0.0);
+        assert!((d_anti - 20_003_931.458_625).abs() < 1e-3);
+
+        // Coincident bearings are 0.0; cardinal bearings match `[0, 360)`.
+        for mode in [
+            CoordMode::PlanarMetres,
+            CoordMode::Wgs84Sphere,
+            CoordMode::Wgs84Ellipsoid,
+        ] {
+            assert_eq!(bearing_deg(mode, 1.0, 2.0, 1.0, 2.0), 0.0);
+            assert!((bearing_deg(mode, 0.0, 0.0, 0.0, 1.0) - 0.0).abs() < 1e-12);
+            assert!((bearing_deg(mode, 0.0, 0.0, 1.0, 0.0) - 90.0).abs() < 1e-12);
+            assert!((bearing_deg(mode, 0.0, 0.0, 0.0, -1.0) - 180.0).abs() < 1e-12);
+            assert!((bearing_deg(mode, 0.0, 0.0, -1.0, 0.0) - 270.0).abs() < 1e-12);
+        }
+    }
 }

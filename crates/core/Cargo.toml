@@ -7,8 +7,17 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Segmented CSR trajectory containers, contracts, and parallel host mobility algorithms"
+description = "Arrow/Parquet-native segmented CSR trajectory containers and parallel Rust mobility engine"
 
 [dependencies]
+arrow-array.workspace = true
+arrow-buffer.workspace = true
+arrow-data.workspace = true
+arrow-schema.workspace = true
+geo.workspace = true
+nalgebra.workspace = true
+parquet.workspace = true
+petgraph.workspace = true
 rayon.workspace = true
+rstar.workspace = true
 serde.workspace = true
